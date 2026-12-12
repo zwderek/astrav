@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+title: "ASTRA-V: Archival Scientific Triage, Reproducible Analysis & Verification"
+message: "If you use ASTRA-V or its deterministic guardrails in scientific publications, please cite this software using the metadata below."
+type: software
+authors:
+  - name: "Project ASTRA-V Contributors"
+version: 0.1.0
+date-released: "2026-12-12"
+license: Apache-2.0
+repository-code: "https://github.com/astrav-org/astrav"
+abstract: >-
+  Deterministic-first AI-agentic archival forensic discovery engine for astronomy.
+  Enforces Two-Plane separation between Plane A network-edge archive harvesting and
+  bounded multi-model LLM triage, and Plane B air-gapped deterministic astrophysics,
+  false-positive falsification, and SHA-256 provenance verification.
+keywords:
+  - astronomy
+  - astrophysics
+  - archival-science
+  - reproducibility
+  - false-positive-falsification
+  - gaia-dr4
+  - euclid
+  - ai-agents

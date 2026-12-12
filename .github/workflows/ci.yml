@@ -1,0 +1,186 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ALLOW_MODEL_REQUESTS: "False"
+  PYTHONHASHSEED: "0"
+  UV_COMPILE_BYTECODE: "1"
+  SMOKE_METRICS_SHA256: "7295c3c09252f96f7d75906a0137607399bf624de87e1df53c2a377813df5811"
+
+jobs:
+  lint-type-arch:
+    name: Lint, Type Check & Two-Plane Architecture (Py 3.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv 0.13.15
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.15"
+          enable-cache: true
+
+      - name: Set up just 1.59.0
+        uses: extractions/setup-just@v4
+        with:
+          just-version: "1.59.0"
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync locked dependencies
+        run: uv sync --frozen --extra local --extra agents --extra ui --extra mcp --group dev
+
+      - name: Run lint, format, ty, and Two-Plane import-linter gates
+        run: just check
+
+  plane-b-isolation:
+    name: Plane B Air-Gap Isolation (astrav[science] ONLY)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv 0.13.15
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.15"
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Build clean Plane B venv (--no-dev --extra science)
+        run: uv sync --frozen --no-dev --no-editable --extra science
+
+      - name: Verify zero network, DB, cloud, UI, MCP, or LLM packages in Plane B
+        run: |
+          .venv/bin/python -c "
+          import importlib.util, sys
+          forbidden = [
+              'httpx', 'requests', 'urllib3', 'astroquery', 'fsspec', 'boto3', 's3fs',
+              'duckdb', 'polars', 'pyarrow', 'psycopg', 'pydantic_ai', 'pydantic_evals',
+              'fastmcp', 'mcp', 'anthropic', 'google', 'openai', 'marimo', 'typer', 'rich',
+          ]
+          leaked = [pkg for pkg in forbidden if importlib.util.find_spec(pkg) is not None]
+          if leaked:
+              sys.exit(f'Plane B isolation violated; leaked packages: {leaked}')
+          print('Plane B dependency air-gap verified: 0 forbidden packages present.')
+          "
+
+      - name: Run astrav-sandbox CLI offline and verify golden metrics.json SHA-256
+        run: |
+          ASTROPY_ALLOW_INTERNET=False .venv/bin/astrav-sandbox \
+            run-batch tests/fixtures/artifacts/smoke_3star/batch.json /tmp/plane_b_smoke
+          (cd /tmp/plane_b_smoke && sha256sum -c SHA256SUMS)
+          actual_sha="$(sha256sum /tmp/plane_b_smoke/metrics.json | awk '{print $1}')"
+          echo "Expected golden SHA-256:    ${SMOKE_METRICS_SHA256}"
+          echo "Plane B venv SHA-256:       ${actual_sha}"
+          test "${actual_sha}" = "${SMOKE_METRICS_SHA256}"
+
+      - name: Run Plane B guardrails unit & property tests without Plane A packages
+        run: |
+          uv pip install --python .venv/bin/python pytest hypothesis
+          ASTROPY_ALLOW_INTERNET=False .venv/bin/pytest tests/unit/guardrails
+
+  test-and-deterministic-eval:
+    name: Offline Unit/Contract Tests & Deterministic Eval ($0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      ALLOW_MODEL_REQUESTS: "False"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv 0.13.15
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.15"
+          enable-cache: true
+
+      - name: Set up just 1.59.0
+        uses: extractions/setup-just@v4
+        with:
+          just-version: "1.59.0"
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync locked dependencies
+        run: uv sync --frozen --extra local --extra agents --extra ui --extra mcp --group dev
+
+      - name: Run Tier-1 unit and FunctionModel/respx contract tests
+        run: just test
+
+      - name: Run Tier-2 deterministic offline pipeline evaluation
+        run: just eval-det
+
+  sandbox-parity:
+    name: Air-Gapped Docker Sandbox SHA-256 Reproducibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Plane B sandbox-runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: sandbox-runtime
+          load: true
+          tags: astrav-sandbox:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify 2x air-gapped read-only runs match golden metrics.json SHA-256
+        run: |
+          chmod -R a+rX "${GITHUB_WORKSPACE}/tests/fixtures/artifacts/smoke_3star"
+          sudo install -d -o 10001 -g 10001 -m 0755 /tmp/sandbox_out_1 /tmp/sandbox_out_2
+
+          for out_dir in /tmp/sandbox_out_1 /tmp/sandbox_out_2; do
+            docker run --rm \
+              --network none \
+              --read-only \
+              --cap-drop ALL \
+              --security-opt no-new-privileges:true \
+              --pids-limit 128 \
+              --tmpfs /tmp:size=512m,noexec,nosuid,nodev,mode=1777 \
+              -e OMP_NUM_THREADS=1 \
+              -e OPENBLAS_NUM_THREADS=1 \
+              -e MKL_NUM_THREADS=1 \
+              -e PYTHONHASHSEED=0 \
+              -u 10001:10001 \
+              -v "${GITHUB_WORKSPACE}/tests/fixtures/artifacts/smoke_3star:/inputs:ro" \
+              -v "${out_dir}:/outputs:rw" \
+              astrav-sandbox:ci \
+              run-batch /inputs/batch.json /outputs
+          done
+
+          sha_run1="$(sha256sum /tmp/sandbox_out_1/metrics.json | awk '{print $1}')"
+          sha_run2="$(sha256sum /tmp/sandbox_out_2/metrics.json | awk '{print $1}')"
+          echo "Expected golden SHA-256:    ${SMOKE_METRICS_SHA256}"
+          echo "Run 1 metrics.json SHA-256: ${sha_run1}"
+          echo "Run 2 metrics.json SHA-256: ${sha_run2}"
+          test "${sha_run1}" = "${SMOKE_METRICS_SHA256}"
+          test "${sha_run2}" = "${SMOKE_METRICS_SHA256}"

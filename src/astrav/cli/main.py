@@ -1,0 +1,349 @@
+"""Typer + Rich CLI for Project ASTRA-V (``astrav``)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import subprocess
+import sys
+from importlib import resources
+from pathlib import Path
+from typing import Annotated, cast
+
+import typer
+from rich.console import Console
+
+from astrav.cli.inspect import render_run_inspection
+from astrav.core.plugins import SURVEY_ENTRY_POINT_GROUP, load_plugins
+from astrav.core.schemas import (
+    CandidateRecord,
+    EvidencePacket,
+    JobStatus,
+    SelectionManifest,
+    TurnUsage,
+)
+from astrav.core.settings import VALID_PROFILES, AstraSettings, ProfileName
+from astrav.evals.harness import run_deterministic_eval
+from astrav.pipeline.harvest import harvest_batch
+from astrav.pipeline.orchestrator import CandidatePipeline
+from astrav.pipeline.runtime import build_runtime, build_survey_client, register_run_if_supported
+from astrav.pipeline.staging import execute_plane_b_batch, stage_plane_b_batch
+from astrav.pipeline.stubs import NullDeterministicRunner
+from astrav.sources.coldcase import ColdCaseTableSource
+from astrav.stores.artifacts import LocalArtifactStore
+from astrav.stores.ledgers import TrialLedger
+from astrav.stores.migrator import verify_sqlite_trial_ledger_triggers
+from astrav.stores.state_sqlite import SqliteStateStore
+
+app = typer.Typer(
+    name="astrav",
+    help="ASTRA-V: Deterministic-first AI-agentic archival forensic discovery engine.",
+    no_args_is_help=True,
+)
+cache_app = typer.Typer(help="Manage bounded local survey LRU cache.")
+app.add_typer(cache_app, name="cache")
+console = Console()
+
+
+def _load_settings(profile: str | None) -> AstraSettings:
+    if profile is None:
+        return AstraSettings()
+    if profile not in VALID_PROFILES:
+        msg = f"Unknown profile {profile!r}; expected one of {sorted(VALID_PROFILES)}."
+        raise typer.BadParameter(msg)
+    return AstraSettings(profile=cast(ProfileName, profile))
+
+
+def _config_sha256(settings: AstraSettings) -> str:
+    payload = json.dumps(settings.model_dump(mode="json"), allow_nan=False, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+@app.command()
+def harvest(
+    table: Annotated[
+        Path,
+        typer.Option("--table", help="Path to CSV/JSON/Parquet candidate table."),
+    ],
+    run_id: Annotated[str, typer.Option("--run-id", help="Run identifier.")] = "run_local",
+    profile: Annotated[
+        str | None,
+        typer.Option("--profile", help="Runtime profile override."),
+    ] = None,
+) -> None:
+    """Plane A feeder: harvest archival survey payloads and mark jobs READY_PLANE_B."""
+    settings = _load_settings(profile)
+    runtime = build_runtime(settings, run_id=run_id)
+    register_run_if_supported(runtime, config_sha256=_config_sha256(settings))
+    manifest = SelectionManifest(manifest_id=run_id, cuts={"table_path": str(table)})
+    candidates = list(ColdCaseTableSource(table).iter_candidates(manifest))
+    plugins = list(load_plugins(SURVEY_ENTRY_POINT_GROUP).values())
+    try:
+        asyncio.run(
+            harvest_batch(
+                run_id=run_id,
+                candidates=candidates,
+                plugins=plugins,
+                survey_client=runtime.survey_client,
+                artifact_store=runtime.artifact_store,
+                state_store=runtime.state_store,
+            )
+        )
+    finally:
+        runtime.close()
+    console.print(f"[green]Harvested {len(candidates)} candidate(s) for run {run_id}.[/green]")
+
+
+@app.command()
+def analyze(
+    run_id: Annotated[str, typer.Option("--run-id", help="Run identifier.")] = "run_local",
+    plane_b_only: Annotated[
+        bool,
+        typer.Option(
+            "--plane-b-only/--live-agents",
+            help="Use zero-LLM NullDeterministicRunner (default) or live PydanticAIAgentRunner.",
+        ),
+    ] = True,
+    worker_id: Annotated[
+        str, typer.Option("--worker-id", help="Worker identifier.")
+    ] = "local-worker-0",
+    profile: Annotated[
+        str | None,
+        typer.Option("--profile", help="Runtime profile override."),
+    ] = None,
+) -> None:
+    """Stage harvested inputs, execute Plane B sandbox batch, and run verified triage."""
+    settings = _load_settings(profile)
+    runtime = build_runtime(settings, run_id=run_id)
+    register_run_if_supported(runtime, config_sha256=_config_sha256(settings))
+
+    if plane_b_only:
+        runner = NullDeterministicRunner()
+    else:
+        from astrav.agents.pydantic_runner import PydanticAIAgentRunner
+        from astrav.pipeline.registry import build_tool_registry
+
+        def _record_usage(cand_id: str, stage: str, attempt: int, usage: TurnUsage) -> None:
+            runtime.cost_ledger.record_and_check(
+                run_id=run_id,
+                candidate_id=cand_id,
+                stage=stage,
+                attempt=attempt,
+                usage=usage,
+            )
+
+        runner = PydanticAIAgentRunner(
+            settings=settings.agents,
+            tool_specs=build_tool_registry(
+                offline_only=False,
+                survey_client=runtime.survey_client,
+                settings=settings,
+            ),
+            usage_callback=_record_usage,
+        )
+
+    processed = 0
+    try:
+        claimed: list[CandidateRecord] = []
+        while True:
+            cand = runtime.state_store.claim_next_candidate(run_id, worker_id=worker_id)
+            if cand is None:
+                break
+            claimed.append(cand)
+
+        if claimed:
+            runs_root = (
+                runtime.artifact_store.root
+                if isinstance(runtime.artifact_store, LocalArtifactStore)
+                else Path("./runs").resolve()
+            )
+            batch_req = stage_plane_b_batch(
+                run_id=run_id,
+                candidates=claimed,
+                artifact_store=runtime.artifact_store,
+                input_dir=runs_root / run_id / "sandbox_in",
+                output_dir=runs_root / run_id / "sandbox_out",
+            )
+            packet_by_id, _ = execute_plane_b_batch(batch_req, runtime.sandbox_runner)
+
+            def _physics_for(
+                cand: CandidateRecord,
+                lookup: dict[str, EvidencePacket] = packet_by_id,
+            ) -> EvidencePacket:
+                return lookup[cand.candidate_id]
+
+            pipeline = CandidatePipeline(
+                store=runtime.state_store,
+                runner=runner,
+                ledger=runtime.cost_ledger,
+                physics_fn=_physics_for,
+                max_referee_loops=settings.agents.max_referee_loops,
+            )
+            for cand in claimed:
+                verdict = asyncio.run(pipeline.run(cand))
+                runtime.state_store.update_status(
+                    run_id,
+                    cand.candidate_id,
+                    JobStatus.COMPLETED,
+                    verdict.stage_completed,
+                    artifact_manifest_sha256=verdict.artifact_manifest_sha256,
+                )
+                processed += 1
+    finally:
+        runtime.close()
+    console.print(f"[green]Analyzed {processed} candidate(s) for run {run_id}.[/green]")
+
+
+@app.command()
+def run(
+    table: Annotated[
+        Path,
+        typer.Option("--table", help="Path to CSV/JSON/Parquet candidate table."),
+    ],
+    run_id: Annotated[str, typer.Option("--run-id", help="Run identifier.")] = "run_local",
+    plane_b_only: Annotated[
+        bool,
+        typer.Option(
+            "--plane-b-only/--live-agents",
+            help="Use zero-LLM NullDeterministicRunner (default) or live PydanticAIAgentRunner.",
+        ),
+    ] = True,
+    profile: Annotated[
+        str | None,
+        typer.Option("--profile", help="Runtime profile override."),
+    ] = None,
+) -> None:
+    """Sequential solo-dev command executing ``harvest`` followed by ``analyze``."""
+    harvest(table=table, run_id=run_id, profile=profile)
+    analyze(run_id=run_id, plane_b_only=plane_b_only, worker_id="local-run", profile=profile)
+
+
+@app.command("eval")
+def eval_cmd(
+    deterministic: Annotated[
+        bool,
+        typer.Option(
+            "--deterministic/--live",
+            help="Run offline deterministic Plane B + Tier-2.5 gate suite ($0).",
+        ),
+    ] = True,
+    fixtures_dir: Annotated[
+        Path,
+        typer.Option(
+            "--fixtures-dir",
+            help="Root directory containing offline Torture Suite batch fixtures.",
+        ),
+    ] = Path("tests/fixtures/artifacts"),
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            help="Directory for gate_report.json and eval artifacts.",
+        ),
+    ] = Path("./runs/eval_deterministic"),
+) -> None:
+    """Run Scientific Charter Gate evaluation suite."""
+    if not deterministic:
+        console.print(
+            "[yellow]Live calibration eval requires explicit API keys and manual run.[/yellow]"
+        )
+        raise typer.Exit(code=2)
+    summary = run_deterministic_eval(fixtures_dir=fixtures_dir, output_dir=output_dir)
+    passed = bool(summary["gate_report"]["passed"])
+    console.print(json.dumps(summary, allow_nan=False, indent=2))
+    if not passed:
+        raise typer.Exit(code=1)
+
+
+@app.command("inspect")
+def inspect_cmd(
+    db_path: Annotated[Path, typer.Option("--db", help="Path to astrav.db.")] = Path(
+        "./runs/astrav.db"
+    ),
+    traces_path: Annotated[
+        Path | None,
+        typer.Option("--traces", help="Optional path to runs/<run_id>/traces.jsonl."),
+    ] = None,
+    immutable: Annotated[
+        bool, typer.Option("--immutable", help="Open SQLite with immutable=1.")
+    ] = False,
+) -> None:
+    """Zero-daemon Rich inspector over ``astrav.db`` and ``traces.jsonl``."""
+    render_run_inspection(db_path, traces_path=traces_path, immutable=immutable, console=console)
+
+
+@app.command()
+def ui(
+    host: Annotated[
+        str, typer.Option("--host", help="Loopback bind host (default 127.0.0.1).")
+    ] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", help="Marimo UI port (default 2718).")] = 2718,
+) -> None:
+    """Launch the Tier-4 read-only Marimo review workbench on loopback."""
+    app_resource = resources.files("astrav").joinpath("ui", "review_app.py")
+    cmd = [
+        sys.executable,
+        "-m",
+        "marimo",
+        "run",
+        str(app_resource),
+        "--host",
+        host,
+        "--port",
+        str(port),
+    ]
+    raise typer.Exit(code=subprocess.call(cmd))
+
+
+@app.command()
+def verify(
+    db_path: Annotated[Path, typer.Option("--db", help="Path to astrav.db.")] = Path(
+        "./runs/astrav.db"
+    ),
+) -> None:
+    """Verify SQLite ``trial_ledger`` append-only triggers and SHA-256 hash chain."""
+    store = SqliteStateStore(db_path)
+    store.initialize()
+    try:
+        verify_sqlite_trial_ledger_triggers(store.connection)
+        valid, count = TrialLedger(store.connection).verify_chain()
+    finally:
+        store.close()
+    if not valid:
+        console.print(f"[red]TrialLedger SHA-256 chain CORRUPT ({count} rows).[/red]")
+        raise typer.Exit(code=1)
+    console.print(f"[green]Verified trial_ledger triggers and hash chain ({count} rows).[/green]")
+
+
+@cache_app.command("prune")
+def cache_prune(
+    cache_dir: Annotated[
+        Path,
+        typer.Option("--cache-dir", help="Local survey cache directory."),
+    ] = Path("./data/cache"),
+    max_gb: Annotated[
+        float,
+        typer.Option("--max-gb", min=0.0, help="Maximum cache size in GiB."),
+    ] = 25.0,
+) -> None:
+    """Evict oldest cached survey responses to stay under ``--max-gb``."""
+    settings = AstraSettings()
+    settings.storage.cache_dir = str(cache_dir)
+    settings.storage.cache_max_gb = max(max_gb, 1e-9)
+    client = build_survey_client(settings)
+    removed = client.prune_cache(max_bytes=int(max_gb * (1024**3)))
+    console.print(f"[green]Pruned {removed} cached file(s) under {cache_dir}.[/green]")
+
+
+@cache_app.command("stats")
+def cache_stats(
+    cache_dir: Annotated[
+        Path,
+        typer.Option("--cache-dir", help="Local survey cache directory."),
+    ] = Path("./data/cache"),
+) -> None:
+    """Show file count and byte size of the local survey cache."""
+    files = [p for p in cache_dir.rglob("*") if p.is_file()] if cache_dir.exists() else []
+    total_bytes = sum(p.stat().st_size for p in files)
+    console.print(f"Cache {cache_dir}: {len(files)} file(s), {total_bytes} bytes")

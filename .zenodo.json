@@ -1,0 +1,21 @@
+{
+  "title": "ASTRA-V: Archival Scientific Triage, Reproducible Analysis & Verification",
+  "description": "Deterministic-first AI-agentic archival forensic discovery engine for astronomy with air-gapped Plane B physics guardrails, append-only SHA-256 TrialLedger, and ProvenanceNumberLock verification.",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "Apache-2.0",
+  "creators": [
+    {
+      "name": "Project ASTRA-V Contributors"
+    }
+  ],
+  "keywords": [
+    "astronomy",
+    "astrophysics",
+    "archival-science",
+    "reproducibility",
+    "gaia-dr4",
+    "euclid",
+    "scientific-verification"
+  ]
+}

@@ -1,0 +1,44 @@
+profile: hpc_slurm
+
+storage:
+  artifact_uri: file:///scratch/astrav/runs
+  state_backend: slurm
+  sqlite_path: /scratch/astrav/runs/astrav.db
+  cache_dir: /scratch/astrav/cache
+  cache_max_gb: 50.0
+
+compute:
+  polars_max_threads: 4
+  duckdb_memory_limit: 4GB
+  duckdb_sweep_memory_limit: 16GB
+  sandbox_backend: apptainer_hpc
+  sandbox_image: /scratch/astrav/images/astrav-sandbox.sif
+  max_workers: 64
+
+agents:
+  tier2a_model: google:gemini-2.5-flash
+  tier2b_model: google:gemini-2.5-flash
+  tier3_model: anthropic:claude-sonnet-4-6
+  anthropic_cache_ttl: "5m"
+  max_referee_loops: 1
+  daily_budget_usd: "0.00"
+  per_candidate_cost_limit_usd: "0.00"
+  request_limit: 3
+  tool_calls_limit: 4
+  output_tokens_limit: 4096
+
+surveys:
+  gaia_max_concurrent_jobs: 3
+  default_maxrec: 2000
+  timeout_s: 60.0
+  max_retries: 3
+
+telemetry:
+  jsonl_enabled: true
+  otlp_endpoint: null
+
+mcp:
+  default_transport: stdio
+  bind_host: 127.0.0.1
+  bind_port: 8765
+  offline_only: true

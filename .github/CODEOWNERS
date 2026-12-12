@@ -1,0 +1,8 @@
+# .github/CODEOWNERS — Protects Plane B physics, prompt rubrics, SQL migrations, and OCI containers
+/src/astrav/guardrails/        @astrav-maintainers @astrav-science-reviewers
+/src/astrav/agents/prompts.py  @astrav-maintainers @astrav-science-reviewers
+/src/astrav/stores/migrations/ @astrav-maintainers
+/manifests/                    @astrav-maintainers @astrav-science-reviewers
+/docker/                       @astrav-maintainers
+/compose.yaml                  @astrav-maintainers
+/.github/workflows/            @astrav-maintainers

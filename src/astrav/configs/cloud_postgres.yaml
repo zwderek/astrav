@@ -1,0 +1,44 @@
+profile: cloud_postgres
+
+storage:
+  artifact_uri: s3://astrav-runs
+  state_backend: postgres
+  sqlite_path: ./runs/astrav.db
+  cache_dir: /var/cache/astrav
+  cache_max_gb: 25.0
+
+compute:
+  polars_max_threads: 4
+  duckdb_memory_limit: 4GB
+  duckdb_sweep_memory_limit: 8GB
+  sandbox_backend: docker_airgap
+  sandbox_image: ghcr.io/astrav-org/astrav-sandbox:dev
+  max_workers: 4
+
+agents:
+  tier2a_model: google:gemini-2.5-flash
+  tier2b_model: google:gemini-2.5-flash
+  tier3_model: anthropic:claude-sonnet-4-6
+  anthropic_cache_ttl: "5m"
+  max_referee_loops: 1
+  daily_budget_usd: "50.00"
+  per_candidate_cost_limit_usd: "0.30"
+  request_limit: 3
+  tool_calls_limit: 4
+  output_tokens_limit: 4096
+
+surveys:
+  gaia_max_concurrent_jobs: 3
+  default_maxrec: 2000
+  timeout_s: 60.0
+  max_retries: 4
+
+telemetry:
+  jsonl_enabled: true
+  otlp_endpoint: http://127.0.0.1:4318
+
+mcp:
+  default_transport: stdio
+  bind_host: 127.0.0.1
+  bind_port: 8765
+  offline_only: false

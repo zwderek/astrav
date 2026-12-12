@@ -1,0 +1,59 @@
+{
+  "candidates": [
+    {
+      "candidate_id": "star_a",
+      "dec_deg": 2.2,
+      "epoch_jyear": 2016.0,
+      "gaia_source_id": 3837181118100001,
+      "metadata": {
+        "label": "clean_photosphere"
+      },
+      "pmdec_mas_yr": null,
+      "pmra_mas_yr": null,
+      "ra_deg": 150.1,
+      "schema_major": 1,
+      "schema_version": "1.0",
+      "source_catalog": "smoke_3star"
+    },
+    {
+      "candidate_id": "star_b",
+      "dec_deg": -12.3,
+      "epoch_jyear": 2016.0,
+      "gaia_source_id": 3837181118100002,
+      "metadata": {
+        "label": "isolated_warm_excess"
+      },
+      "pmdec_mas_yr": null,
+      "pmra_mas_yr": null,
+      "ra_deg": 210.5,
+      "schema_major": 1,
+      "schema_version": "1.0",
+      "source_catalog": "smoke_3star"
+    },
+    {
+      "candidate_id": "star_c",
+      "dec_deg": 45.6,
+      "epoch_jyear": 2016.0,
+      "gaia_source_id": 3837181118100003,
+      "metadata": {
+        "label": "blended_warm_excess"
+      },
+      "pmdec_mas_yr": null,
+      "pmra_mas_yr": null,
+      "ra_deg": 280.75,
+      "schema_major": 1,
+      "schema_version": "1.0",
+      "source_catalog": "smoke_3star"
+    }
+  ],
+  "falsifiers": [
+    "cutout_aperture_metrics",
+    "sed_grid_bic",
+    "hotdog_blend_prior"
+  ],
+  "input_dir": ".",
+  "output_dir": "/outputs",
+  "run_id": "smoke_3star",
+  "schema_major": 1,
+  "schema_version": "1.0"
+}

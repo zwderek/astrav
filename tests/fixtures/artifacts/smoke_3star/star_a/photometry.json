@@ -1,0 +1,64 @@
+{
+  "photometry": [
+    {
+      "band": "GAIA_BP",
+      "flux_err_mjy": 1.552,
+      "flux_mjy": 51.6845,
+      "wavelength_um": 0.511
+    },
+    {
+      "band": "GAIA_G",
+      "flux_err_mjy": 2.062,
+      "flux_mjy": 67.4532,
+      "wavelength_um": 0.622
+    },
+    {
+      "band": "GAIA_RP",
+      "flux_err_mjy": 2.396,
+      "flux_mjy": 79.6709,
+      "wavelength_um": 0.777
+    },
+    {
+      "band": "2MASS_J",
+      "flux_err_mjy": 2.161,
+      "flux_mjy": 70.5021,
+      "wavelength_um": 1.235
+    },
+    {
+      "band": "2MASS_H",
+      "flux_err_mjy": 1.664,
+      "flux_mjy": 55.2935,
+      "wavelength_um": 1.662
+    },
+    {
+      "band": "2MASS_KS",
+      "flux_err_mjy": 1.22,
+      "flux_mjy": 39.756,
+      "wavelength_um": 2.159
+    },
+    {
+      "band": "WISE_W1",
+      "flux_err_mjy": 0.6457,
+      "flux_mjy": 20.9211,
+      "wavelength_um": 3.368
+    },
+    {
+      "band": "WISE_W2",
+      "flux_err_mjy": 0.3916,
+      "flux_mjy": 12.3469,
+      "wavelength_um": 4.618
+    },
+    {
+      "band": "WISE_W3",
+      "flux_err_mjy": 0.08474,
+      "flux_mjy": 2.18352,
+      "wavelength_um": 12.082
+    },
+    {
+      "band": "WISE_W4",
+      "flux_err_mjy": 0.04013,
+      "flux_mjy": 0.658968,
+      "wavelength_um": 22.194
+    }
+  ]
+}

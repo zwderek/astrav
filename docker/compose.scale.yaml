@@ -1,0 +1,84 @@
+# docker/compose.scale.yaml — Opt-In Observability & Cloud-Parity Overlays
+# Usage (run at most ONE scale profile at a time on 16 GB RAM hosts):
+#   docker compose -f compose.yaml -f docker/compose.scale.yaml --profile obs up -d
+#   docker compose -f compose.yaml -f docker/compose.scale.yaml --profile cloud-sim up -d
+
+services:
+  # Opt-in OpenTelemetry UI & collector (Elastic License 2.0 / ELv2 — never required by default)
+  phoenix:
+    image: arizephoenix/phoenix:version-15.10.0
+    profiles: ["obs"]
+    ports:
+      - "127.0.0.1:6006:6006"
+      - "127.0.0.1:4317:4317"
+    environment:
+      TZ: UTC
+      PHOENIX_WORKING_DIR: /phoenix-data
+    volumes:
+      - phoenix_data:/phoenix-data
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1024m
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+    restart: unless-stopped
+
+  # Opt-in PostgreSQL 17 state & distributed lease simulator (SKIP LOCKED parity)
+  postgres:
+    image: postgres:17.2-alpine
+    profiles: ["cloud-sim"]
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      TZ: UTC
+      POSTGRES_USER: ${POSTGRES_USER:-astrav}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-astrav-local-sim}
+      POSTGRES_DB: ${POSTGRES_DB:-astrav}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-astrav} -d $${POSTGRES_DB:-astrav}"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    restart: unless-stopped
+
+  # Opt-in S3-compatible object store via RustFS (Apache-2.0, loopback-only)
+  rustfs:
+    image: rustfs/rustfs:1.0.7
+    profiles: ["cloud-sim"]
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    environment:
+      TZ: UTC
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ACCESS_KEY: ${AWS_ACCESS_KEY_ID:-astrav-local-sim}
+      RUSTFS_SECRET_KEY: ${AWS_SECRET_ACCESS_KEY:-astrav-local-sim-key}
+    volumes:
+      - rustfs_data:/data
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    restart: unless-stopped
+
+volumes:
+  phoenix_data:
+  pg_data:
+  rustfs_data:

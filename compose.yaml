@@ -1,0 +1,118 @@
+# compose.yaml — Lean Day-1 Two-Plane Stack (Scale overlays live in docker/compose.scale.yaml)
+name: astrav
+
+x-common-env: &common-env
+  TZ: UTC
+  PYTHONUNBUFFERED: "1"
+
+x-app-build: &app-build
+  context: .
+  dockerfile: docker/Dockerfile
+  target: app-runtime
+  args:
+    PYTHON_VERSION: ${PYTHON_VERSION:-3.12}
+    UID: ${HOST_UID:-1000}
+    GID: ${HOST_GID:-1000}
+    INSTALL_CLOUD: ${INSTALL_CLOUD:-false}
+  tags:
+    - astrav-app:local
+    - ghcr.io/astrav-org/astrav-app:dev
+
+services:
+  app:
+    build: *app-build
+    image: ghcr.io/astrav-org/astrav-app:dev
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      <<: *common-env
+      ASTRAV_STORAGE__SQLITE_PATH: /runs/astrav.db
+      ASTRAV_STORAGE__ARTIFACT_URI: file:///runs
+      ASTRAV_STORAGE__CACHE_DIR: /data/cache
+    volumes:
+      - ./runs:/runs
+      - ./data:/data
+      - ./manifests:/app/manifests:ro
+    mem_limit: 1280m
+    cpus: 6.0
+    deploy:
+      resources:
+        limits:
+          memory: 1280M
+          cpus: "6.0"
+    restart: "no"
+
+  sandbox:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: sandbox-runtime
+      args:
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.12}
+        UID: ${HOST_UID:-1000}
+        GID: ${HOST_GID:-1000}
+      tags:
+        - astrav-sandbox:local
+        - ghcr.io/astrav-org/astrav-sandbox:dev
+    image: astrav-sandbox:local
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    tmpfs:
+      - /tmp:size=512m,noexec,nosuid,nodev,mode=1777
+    environment:
+      <<: *common-env
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      PYTHONHASHSEED: "0"
+    volumes:
+      - ${SANDBOX_IN_DIR:-./runs/sandbox_in}:/inputs:ro
+      - ${SANDBOX_OUT_DIR:-./runs/sandbox_out}:/outputs:rw
+    mem_limit: 1280m
+    cpus: 4.0
+    deploy:
+      resources:
+        limits:
+          memory: 1280M
+          cpus: "4.0"
+          pids: 128
+    restart: "no"
+
+  ui:
+    build: *app-build
+    image: ghcr.io/astrav-org/astrav-app:dev
+    profiles: ["ui"]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    command: ["ui", "--host", "0.0.0.0", "--port", "2718"]
+    ports:
+      - "127.0.0.1:2718:2718"
+    environment:
+      <<: *common-env
+      ASTRAV_RUNS_DIR: /runs
+      ASTRAV_STORAGE__SQLITE_PATH: /runs/astrav.db
+      ASTRAV_STORAGE__ARTIFACT_URI: file:///runs
+    volumes:
+      - ./runs:/runs:ro
+      - ./runs/human_decisions:/decisions:rw
+    develop:
+      watch:
+        # Coupled to PYTHON_VERSION build arg so Py 3.12 -> 3.13 upgrades stay in sync
+        - action: sync
+          path: ./src/astrav/ui
+          target: /app/.venv/lib/python${PYTHON_VERSION:-3.12}/site-packages/astrav/ui
+        - action: rebuild
+          path: ./uv.lock
+    mem_limit: 768m
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+    restart: unless-stopped

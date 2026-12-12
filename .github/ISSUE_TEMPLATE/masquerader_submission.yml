@@ -1,0 +1,76 @@
+name: Astrophysical Masquerader / Artifact Submission
+description: Contribute a known false-positive masquerader or instrumental artifact to ASTRA-V's open regression Torture Suite.
+title: "[Masquerader]: "
+labels: ["science", "torture-suite", "masquerader"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping harden **ASTRA-V** against false-positive anomalies! Every verified astrophysical masquerader or instrumental artifact added to our open Torture Suite directly improves false-positive calibration for the community.
+
+  - type: input
+    id: target_id
+    attributes:
+      label: Target Designation & Primary Catalog ID
+      description: Canonical identifier (e.g., Gaia DR4/DR3 source_id, AllWISE ID, TIC ID, or SIMBAD main ID).
+      placeholder: "Gaia DR3 1234567890123456789"
+    validations:
+      required: true
+
+  - type: input
+    id: coordinates
+    attributes:
+      label: Sky Coordinates (ICRS RA, Dec in decimal degrees & epoch)
+      description: Exact ICRS right ascension and declination in decimal degrees, plus reference epoch (e.g., J2016.0 or J2000.0).
+      placeholder: "RA=184.74012, Dec=+12.39104 (Epoch J2016.0)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: masquerader_class
+    attributes:
+      label: Masquerader / Artifact Category
+      description: Select the true underlying physical or instrumental mechanism that mimics an anomaly.
+      options:
+        - Background AGN / Hot DOG / High-z Galaxy PSF Blend (Hephaistos B/C/D/E class)
+        - Unresolved Binary / Hierarchical Triple / Crowded Stellar Blend
+        - Young Stellar Object (YSO) / AGB Dust Shell / Planetary Nebula
+        - Galactic Cirrus / Nebular Thermal Emission Contamination
+        - Instrumental Artifact (Diffraction Spike, Persistence, Saturation, Ghost, Bad Pixel)
+        - Proper-Motion Cross-Match Mismatch / Epoch Propagation Error
+        - Cadence Alias / Window-Function Artifact
+        - Expected Verdict: ARCHIVALLY_UNRESOLVABLE (PSF Confusion Floor)
+        - Other (explain below)
+    validations:
+      required: true
+
+  - type: input
+    id: expected_verdict
+    attributes:
+      label: Expected ASTRA-V Canonical Verdict
+      description: Which machine-validated CandidateVerdict should ASTRA-V emit for this object?
+      placeholder: "INSTRUMENTAL_ARTIFACT / KNOWN_MIMIC / ARCHIVALLY_UNRESOLVABLE"
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostic_evidence
+    attributes:
+      label: Quantitative Falsifier Signature & Archival Evidence
+      description: Describe the decisive archival observation or metric that exposes this masquerader (e.g., Euclid VIS 0.16 arcsec offset, Legacy DR10 residual dipole, VLASS radio peak, NEOWISE variability, or ADS bibcode).
+      placeholder: |
+        - Surveys affected: AllWISE W3/W4 excess; Gaia DR4 G=14.2 FGK star
+        - Resolving observation: Legacy Survey DR10 z-band residual shows 1.4 arcsec background galaxy offset
+        - Literature reference (ADS bibcode / DOI, if published): 2026A&A...000A...1X
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Open-Science Fixture Confirmation
+      options:
+        - label: This submission uses public archival astronomy metadata/coordinates and contains zero proprietary data or credentials.
+          required: true
+        - label: I agree to contribute this test case under the repository's Apache-2.0 license for inclusion in the ASTRA-V calibration suite.
+          required: true

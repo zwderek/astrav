@@ -1,0 +1,33 @@
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+
+# Runtime artifacts, caches, and databases
+runs/
+data/
+.venv/
+*.db*
+*.sqlite*
+
+# Python bytecode and build outputs
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.egg-info/
+
+# Tool caches and test artifacts
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+.cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# OS and editor metadata
+.DS_Store
+Thumbs.db

@@ -1,0 +1,61 @@
+# mkdocs.yml — Standard documentation config compatible with Zensical (>=0.1.0) and mkdocs-material
+site_name: Project ASTRA-V
+site_description: Deterministic-First AI-Agentic Archival Forensic Discovery Engine for Astronomy
+site_url: https://astrav-org.github.io/astrav/
+repo_url: https://github.com/astrav-org/astrav
+repo_name: astrav-org/astrav
+docs_dir: docs
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.indexes
+    - content.code.copy
+    - search.suggest
+    - search.highlight
+
+plugins:
+  - search
+  - mkdocstrings:
+      default_handler: python
+      handlers:
+        python:
+          paths:
+            - src
+          options:
+            docstring_style: google
+            show_source: true
+            show_root_heading: true
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences
+
+nav:
+  - Home: index.md
+  - Tutorials:
+      - Quickstart (WSL2 & Air-Gapped Sandbox): tutorials/quickstart.md
+  - How-To Guides:
+      - Writing a Survey or Falsifier Plugin: how-to/plugins.md
+      - Air-Gapped HPC Apptainer Deployment: how-to/apptainer-hpc.md
+      - Cloud Parity Simulator (PostgreSQL 17 & RustFS): how-to/cloud-sim.md
+  - Scientific Architecture:
+      - Two-Plane Separation & Import Contracts: science/two-plane-architecture.md
+      - Provenance Number Lock & TrialLedger: science/provenance-and-ledgers.md
+      - Calibration Ladder & Masquerader Suite: science/calibration-gates.md
+  - API Reference:
+      - Core Contracts & Schemas: reference/core.md
+      - Plane B Offline Guardrails: reference/guardrails.md
+      - Pipeline & Stores: reference/pipeline.md

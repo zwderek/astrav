@@ -1,0 +1,7 @@
+{
+  "astrometric_sigma_arcsec": 0.8,
+  "beam_fwhm_arcsec": 12.0,
+  "centroid_offset_arcsec": 4.0,
+  "excess_flux_mjy": 5.0,
+  "n_gaia_neighbors": 1
+}
