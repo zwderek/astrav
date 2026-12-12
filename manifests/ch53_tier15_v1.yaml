@@ -1,0 +1,21 @@
+schema_major: 1
+schema_version: "1.0"
+manifest_id: ch53_tier15_v1
+description: "Contardo & Hogg (2024, arXiv:2403.18941) 53 FGK mid-infrared excess candidates locked for Tier-1.5 verification."
+n_effective_trials: 4897002
+locked_sha256: e5970a36a49ae6f911cb22e12d2235e31528abbac5e9f988d1a2503b5cdb429a
+cuts:
+  table_path: manifests/contardo_hogg_53.csv
+  table_sha256: e5970a36a49ae6f911cb22e12d2235e31528abbac5e9f988d1a2503b5cdb429a
+  source_paper: "Contardo & Hogg (2024), AJ 168, 109 (arXiv:2403.18941)"
+  upstream_repository: "https://github.com/contardog/NotATechnosignatureSearch"
+  candidate_count: 53
+  spectral_types: "FGK main-sequence"
+  gaia_source_release: "DR3_resolved_to_DR4"
+  reference_epoch_jyear: 2016.0
+  control_count: 200
+  control_catalog_path: data/catalogs/control_200.parquet
+  control_match_features:
+    - phot_g_mean_mag
+    - bp_rp
+    - abs_b_deg

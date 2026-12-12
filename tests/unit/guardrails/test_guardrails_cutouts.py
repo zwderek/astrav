@@ -14,15 +14,19 @@ from astropy.io import fits
 from guardrails_testkit import gaussian_image, pattern_noise, write_fits_fz
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from PIL import Image
 
 from astrav.core.schemas import CandidateRecord
 from astrav.guardrails import cutouts
 from astrav.guardrails.cutouts import (
+    CONTACT_SHEET_PANELS,
+    MAX_CONTACT_SHEET_PX,
     CutoutApertureFalsifier,
     CutoutError,
     CutoutMetricsInput,
     band_name,
     compute_cutout_metrics,
+    detect_off_source_residuals,
     load_cutout,
     render_contact_sheet,
     run_cutout_metrics_tool,
@@ -156,7 +160,7 @@ def test_band_name_strips_double_suffix() -> None:
     assert band_name(Path("legacy_r.fits")) == "legacy_r"
 
 
-def test_contact_sheet_is_png_and_deterministic(tmp_path: Path) -> None:
+def test_contact_sheet_is_png_deterministic_and_within_1024px(tmp_path: Path) -> None:
     stamps = {
         "wise_w1": gaussian_image(),
         "wise_w4": gaussian_image(amplitude=50.0) + pattern_noise(),
@@ -167,8 +171,110 @@ def test_contact_sheet_is_png_and_deterministic(tmp_path: Path) -> None:
     assert data.startswith(b"\x89PNG\r\n\x1a\n")
     assert data == second.read_bytes()
     assert b"Software" not in data
-    with pytest.raises(CutoutError):
-        render_contact_sheet({}, tmp_path / "c.png")
+    with Image.open(first) as img:
+        width, height = img.size
+        assert width <= MAX_CONTACT_SHEET_PX
+        assert height <= MAX_CONTACT_SHEET_PX
+        assert width == 960
+        assert height == 640
+
+    # Missing all panels must render 6 explicit NO DATA placeholders without crashing.
+    empty = render_contact_sheet({}, tmp_path / "empty.png", title="no_data_cand")
+    assert empty.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(empty) as img:
+        assert img.size[0] <= MAX_CONTACT_SHEET_PX
+        assert img.size[1] <= MAX_CONTACT_SHEET_PX
+
+    with pytest.raises(CutoutError, match="max_size_px"):
+        render_contact_sheet(stamps, tmp_path / "too_big.png", max_size_px=2048)
+    with pytest.raises(CutoutError, match="dpi"):
+        render_contact_sheet(stamps, tmp_path / "bad_dpi.png", dpi=0)
+
+
+def test_contact_sheet_full_six_panels_and_missing_sed_handling(tmp_path: Path) -> None:
+    assert CONTACT_SHEET_PANELS == (
+        "Optical",
+        "Residual/NIR",
+        "unWISE W1/W2",
+        "W3/W4",
+        "Radio",
+        "SED",
+    )
+    stamps = {
+        "legacy_r": gaussian_image(amplitude=1200.0),
+        "ls_dr10_resid": pattern_noise() + gaussian_image(24.0, 10.0, 200.0, background=0.0),
+        "unwise_w1": gaussian_image(amplitude=900.0),
+        "wise_w4": gaussian_image(amplitude=400.0),
+        "vlass": gaussian_image(amplitude=50.0, background=0.0) + pattern_noise() * 0.2,
+    }
+    sed_points = [
+        {"band": "GAIA_G", "wavelength_um": 0.622, "flux_mjy": 100.0, "flux_err_mjy": 3.0},
+        {"band": "2MASS_KS", "wavelength_um": 2.159, "flux_mjy": 30.0, "flux_err_mjy": 1.0},
+        {"band": "WISE_W4", "wavelength_um": 22.194, "flux_mjy": 5.0, "flux_err_mjy": 0.3},
+    ]
+    sed_models = {"Star+Disk": ([0.622, 2.159, 22.194], [99.0, 30.5, 5.1])}
+    out = render_contact_sheet(
+        stamps,
+        tmp_path / "full.png",
+        title="full_6panel",
+        max_size_px=800,
+        sed_points=sed_points,
+        sed_models=sed_models,
+    )
+    with Image.open(out) as img:
+        assert img.size[0] <= 800
+        assert img.size[1] <= 800
+
+    # All-NaN panel and non-positive SED points degrade cleanly to NO DATA.
+    degraded = render_contact_sheet(
+        {"optical": np.full((16, 16), np.nan)},
+        tmp_path / "degraded.png",
+        sed_points=[{"wavelength_um": 22.0, "flux_mjy": -1.0, "flux_err_mjy": 0.1}],
+    )
+    assert degraded.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_photutils_off_source_residual_detection_and_falsifier(tmp_path: Path) -> None:
+    # Clean noise-only residual stamp has zero off-source detections.
+    clean = pattern_noise(side=48, seed=1)
+    clean_res = detect_off_source_residuals(clean)
+    assert clean_res.has_off_source_residual is False
+    assert clean_res.n_off_source_detections == 0
+    assert clean_res.min_off_source_offset_px is None
+
+    # Central residual inside exclusion radius is ignored.
+    central_only = clean + gaussian_image(23.5, 23.5, 120.0, background=0.0, side=48)
+    central_res = detect_off_source_residuals(central_only, exclusion_radius_px=4.0)
+    assert central_res.has_off_source_residual is False
+
+    # Off-source point residual is detected accurately.
+    off_src = clean + gaussian_image(35.0, 14.0, 150.0, background=0.0, side=48)
+    det_res = detect_off_source_residuals(off_src, exclusion_radius_px=4.0)
+    assert det_res.has_off_source_residual is True
+    assert det_res.n_off_source_detections >= 1
+    assert det_res.max_off_source_snr > 10.0
+    assert det_res.min_off_source_offset_px is not None
+    assert abs(det_res.detections[0].x_px - 35.0) < 0.7
+    assert abs(det_res.detections[0].y_px - 14.0) < 0.7
+
+    # Extended flat-top off-source blob is caught by segmentation detector.
+    extended = clean.copy()
+    extended[6:13, 6:13] += 80.0
+    ext_res = detect_off_source_residuals(extended, exclusion_radius_px=4.0)
+    assert ext_res.has_off_source_residual is True
+
+    # Flat and all-NaN residual stamps never crash.
+    assert detect_off_source_residuals(np.zeros((24, 24))).has_off_source_residual is False
+    assert detect_off_source_residuals(np.full((24, 24), np.nan)).has_off_source_residual is False
+
+    # Falsifier integrates off-source residual detection on *resid*.fits.fz stamps.
+    cand = CandidateRecord(candidate_id="resid_test", ra_deg=1.0, dec_deg=1.0)
+    write_fits_fz(tmp_path / "legacy_resid.fits.fz", np.rint(off_src).astype(np.int32))
+    out = CutoutApertureFalsifier().run(cand, tmp_path)
+    assert not out.passed
+    assert "OFF_SOURCE_RESIDUAL:legacy_resid" in out.flags
+    assert out.metrics["legacy_resid.off_source_residual_count"] >= 1.0
+    assert out.metrics["legacy_resid.off_source_residual_max_snr"] > 10.0
 
 
 def test_cutouts_module_never_uses_pyplot() -> None:

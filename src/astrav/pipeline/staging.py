@@ -3,34 +3,106 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
+import warnings
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+import numpy as np
+from astropy.io import fits
+from astropy.wcs import WCS
 
 from astrav.core.ports import ArtifactStore, SandboxRunner
 from astrav.core.schemas import CandidateRecord, EvidencePacket, SandboxBatchRequest
 from astrav.guardrails import (
+    ASTROMETRY_FILE,
     BATCH_MANIFEST_FILE,
     BLEND_FILE,
     CUTOUT_SUFFIX,
     PHOTOMETRY_FILE,
 )
+from astrav.guardrails.astrometry import (
+    AstrometryPayload,
+    EpochPropagationInput,
+    propagate_epoch,
+)
+from astrav.guardrails.cutouts import MAX_CUTOUT_SIDE_PX, load_cutout
+from astrav.guardrails.photometry import convert_magnitude_point
 from astrav.stores.artifacts import LocalArtifactStore
 
-# Zero-point flux densities (mJy) for Vega/AB magnitudes when synthesizing photometry.json.
-_BAND_SPECS: dict[str, tuple[str, float, float]] = {
-    "phot_g_mean_mag": ("GAIA_G", 0.622, 3.229e6),
-    "phot_bp_mean_mag": ("GAIA_BP", 0.511, 3.552e6),
-    "phot_rp_mean_mag": ("GAIA_RP", 0.777, 2.555e6),
-    "w1mpro": ("WISE_W1", 3.368, 3.095e5),
-    "w2mpro": ("WISE_W2", 4.618, 1.718e5),
-    "w3mpro": ("WISE_W3", 12.082, 3.167e4),
-    "w4mpro": ("WISE_W4", 22.194, 8.363e3),
+SURVEY_STAGE_ORDER: tuple[str, ...] = (
+    "gaia_dr4",
+    "neowise",
+    "legacy_dr10",
+    "radio_cutout",
+    "vetting",
+)
+
+# Gaia DR3/DR4 Vega photometric zero points (Riello et al. 2021, A&A 649, A3).
+_GAIA_BP_VEGA_ZP = 25.3385
+_GAIA_RP_VEGA_ZP = 24.7479
+_ALLWISE_EPOCH_JYEAR = 2010.5
+_MIN_MAG_ERR_FLOOR = 0.02
+_DEFAULT_WISE_MAG_ERR = 0.05
+_DEFAULT_2MASS_MAG_ERR = 0.03
+
+_BAND_WAVELENGTH_UM: dict[str, float] = {
+    "GAIA_BP": 0.511,
+    "GAIA_G": 0.622,
+    "GAIA_RP": 0.777,
+    "2MASS_J": 1.235,
+    "2MASS_H": 1.662,
+    "2MASS_KS": 2.159,
+    "WISE_W1": 3.368,
+    "WISE_W2": 4.618,
+    "WISE_W3": 12.082,
+    "WISE_W4": 22.194,
 }
 
 
-def _mag_to_mjy(mag: float, f0_mjy: float) -> float:
-    return float(f0_mjy * (10.0 ** (-0.4 * mag)))
+def _finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int | float):
+        num = float(val)
+        return num if math.isfinite(num) else None
+    if isinstance(val, str):
+        text = val.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+        except ValueError:
+            return None
+        return num if math.isfinite(num) else None
+    return None
+
+
+def _finite_int(val: Any) -> int | None:
+    num = _finite_float(val)
+    if num is None:
+        return None
+    rounded = round(num)
+    return rounded if math.isclose(num, float(rounded), abs_tol=1e-6) else None
+
+
+def _as_dict(val: Any) -> dict[str, Any]:
+    return dict(val) if isinstance(val, dict) else {}
+
+
+def _as_list(val: Any) -> list[Any]:
+    return list(val) if isinstance(val, list) else []
+
+
+def _first_record(payload: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(payload, Mapping):
+        return {}
+    recs = payload.get("records")
+    if isinstance(recs, list) and recs and isinstance(recs[0], dict):
+        return dict(recs[0])
+    return {}
 
 
 def _read_raw_payload(
@@ -50,32 +122,748 @@ def _read_raw_payload(
     return artifact_store.read_json(uri)
 
 
-def _extract_photometry(raw_payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen: set[str] = set()
-    points: list[dict[str, Any]] = []
-    for payload in raw_payloads:
+def _vega_point(band: str, mag: float, mag_err: float) -> dict[str, Any] | None:
+    wav_um = _BAND_WAVELENGTH_UM[band]
+    eff_err = max(_MIN_MAG_ERR_FLOOR, mag_err)
+    try:
+        conv = convert_magnitude_point(
+            band=band,
+            wavelength_um=wav_um,
+            mag=mag,
+            mag_err=eff_err,
+            mag_system="Vega",
+        )
+    except ValueError:
+        return None
+    return {
+        "band": band,
+        "wavelength_um": wav_um,
+        "flux_mjy": round(conv.flux_mjy, 6),
+        "flux_err_mjy": round(max(1e-6, conv.flux_err_mjy), 6),
+    }
+
+
+def _flux_to_vega_mag_and_err(
+    flux: float | None,
+    flux_err: float | None,
+    zp: float,
+) -> tuple[float | None, float]:
+    if flux is None or flux <= 0.0:
+        return None, 0.03
+    mag = -2.5 * math.log10(flux) + zp
+    if flux_err is not None and flux_err > 0.0:
+        err = max(_MIN_MAG_ERR_FLOOR, (2.5 / math.log(10.0)) * (flux_err / flux))
+    else:
+        err = 0.03
+    return mag, err
+
+
+def _is_wise_detection(ph_qual: str | None, band_idx: int, mag_err: float | None) -> bool:
+    """Return True when WISE band ``band_idx`` (0..3) is a real detection, not an upper limit."""
+    if mag_err is not None and mag_err > 0.0:
+        return True
+    if ph_qual is None or len(ph_qual) <= band_idx:
+        # Synthetic/unit-test payloads without ph_qual treat provided magnitudes as detections.
+        return True
+    code = ph_qual[band_idx].upper()
+    return code not in ("U", "X")
+
+
+def _extract_photometry_from_surveys(
+    candidate: CandidateRecord,
+    payloads_by_plugin: Mapping[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Synthesize broadband SED points across Gaia DR4, 2MASS, and AllWISE/NEOWISE."""
+    meta = candidate.metadata
+    gaia_rec = _first_record(payloads_by_plugin.get("gaia_dr4"))
+    neo_rec = _first_record(payloads_by_plugin.get("neowise"))
+    allwise = _as_dict(neo_rec.get("allwise"))
+    lc_stats = _as_dict(neo_rec.get("lightcurve_stats"))
+
+    points_by_band: dict[str, dict[str, Any]] = {}
+
+    def _add(band: str, mag: float | None, err: float | None, default_err: float) -> None:
+        if band in points_by_band or mag is None:
+            return
+        pt = _vega_point(band, mag, err if (err is not None and err > 0.0) else default_err)
+        if pt is not None:
+            points_by_band[band] = pt
+
+    # 1. Gaia G, BP, RP (direct magnitude -> Gaia photo-electron flux -> (G, BP-RP) fallback).
+    g_mag = _finite_float(gaia_rec.get("phot_g_mean_mag")) or _finite_float(
+        meta.get("phot_g_mean_mag")
+    )
+    g_err = _finite_float(gaia_rec.get("phot_g_mean_mag_error")) or _finite_float(
+        meta.get("phot_g_mean_mag_error")
+    )
+    _add("GAIA_G", g_mag, g_err, _MIN_MAG_ERR_FLOOR)
+
+    bp_mag = _finite_float(gaia_rec.get("phot_bp_mean_mag")) or _finite_float(
+        meta.get("phot_bp_mean_mag")
+    )
+    bp_err = _finite_float(gaia_rec.get("phot_bp_mean_mag_error")) or _finite_float(
+        meta.get("phot_bp_mean_mag_error")
+    )
+    if bp_mag is None:
+        bp_mag, bp_err_f = _flux_to_vega_mag_and_err(
+            _finite_float(gaia_rec.get("phot_bp_mean_flux"))
+            or _finite_float(meta.get("phot_bp_mean_flux")),
+            _finite_float(gaia_rec.get("phot_bp_mean_flux_error")),
+            _GAIA_BP_VEGA_ZP,
+        )
+        bp_err = bp_err or bp_err_f
+
+    rp_mag = _finite_float(gaia_rec.get("phot_rp_mean_mag")) or _finite_float(
+        meta.get("phot_rp_mean_mag")
+    )
+    rp_err = _finite_float(gaia_rec.get("phot_rp_mean_mag_error")) or _finite_float(
+        meta.get("phot_rp_mean_mag_error")
+    )
+    if rp_mag is None:
+        rp_mag, rp_err_f = _flux_to_vega_mag_and_err(
+            _finite_float(gaia_rec.get("phot_rp_mean_flux"))
+            or _finite_float(meta.get("phot_rp_mean_flux")),
+            _finite_float(gaia_rec.get("phot_rp_mean_flux_error")),
+            _GAIA_RP_VEGA_ZP,
+        )
+        rp_err = rp_err or rp_err_f
+
+    bp_rp = _finite_float(gaia_rec.get("bp_rp")) or _finite_float(meta.get("bp_rp"))
+    if bp_mag is None and rp_mag is None and g_mag is not None and bp_rp is not None:
+        bp_mag = g_mag + 0.35 * bp_rp
+        rp_mag = bp_mag - bp_rp
+        bp_err = 0.05
+        rp_err = 0.05
+
+    _add("GAIA_BP", bp_mag, bp_err, 0.03)
+    _add("GAIA_RP", rp_mag, rp_err, 0.03)
+
+    # 2. 2MASS NIR J, H, Ks (from AllWISE cross-match, Gaia/Vetting records, or catalog metadata).
+    for band, mag_keys, err_keys in (
+        ("2MASS_J", ("j_m", "j_m_2mass"), ("j_msigcom", "j_msig_2mass", "j_m_error")),
+        ("2MASS_H", ("h_m", "h_m_2mass"), ("h_msigcom", "h_msig_2mass", "h_m_error")),
+        (
+            "2MASS_KS",
+            ("ks_m", "k_m", "k_m_2mass"),
+            ("ks_msigcom", "k_msigcom", "k_msig_2mass", "ks_m_error"),
+        ),
+    ):
+        m_val: float | None = None
+        e_val: float | None = None
+        for source in (allwise, neo_rec, gaia_rec, meta):
+            if m_val is None:
+                for mk in mag_keys:
+                    m_val = _finite_float(source.get(mk))
+                    if m_val is not None:
+                        break
+            if e_val is None:
+                for ek in err_keys:
+                    e_val = _finite_float(source.get(ek))
+                    if e_val is not None:
+                        break
+        _add(band, m_val, e_val, _DEFAULT_2MASS_MAG_ERR)
+
+    # 3. AllWISE / NEOWISE W1-W4 (skipping W3/W4 95% upper limits marked ph_qual == 'U'/'X').
+    raw_ph_qual = neo_rec.get("ph_qual") or allwise.get("ph_qual") or meta.get("ph_qual")
+    ph_qual = (
+        str(raw_ph_qual).strip() if isinstance(raw_ph_qual, str) and raw_ph_qual.strip() else None
+    )
+
+    wise_specs = (
+        (
+            "WISE_W1",
+            0,
+            "w1mpro",
+            "w1sigmpro",
+            "w1mpro_error",
+            "w1_weighted_mean_mag",
+            "unwise_w1_mag",
+        ),
+        (
+            "WISE_W2",
+            1,
+            "w2mpro",
+            "w2sigmpro",
+            "w2mpro_error",
+            "w2_weighted_mean_mag",
+            "unwise_w2_mag",
+        ),
+        ("WISE_W3", 2, "w3mpro", "w3sigmpro", "w3mpro_error", None, None),
+        ("WISE_W4", 3, "w4mpro", "w4sigmpro", "w4mpro_error", None, None),
+    )
+    for band, idx, m_key, sig_key, meta_err_key, lc_key, unwise_key in wise_specs:
+        w_mag = (
+            _finite_float(neo_rec.get(m_key))
+            or _finite_float(allwise.get(m_key))
+            or (_finite_float(lc_stats.get(lc_key)) if lc_key is not None else None)
+            or _finite_float(meta.get(m_key))
+            or (_finite_float(meta.get(unwise_key)) if unwise_key is not None else None)
+        )
+        w_err = (
+            _finite_float(allwise.get(sig_key))
+            or _finite_float(neo_rec.get(sig_key))
+            or _finite_float(meta.get(sig_key))
+            or _finite_float(meta.get(meta_err_key))
+        )
+        if w_mag is not None and _is_wise_detection(ph_qual, idx, w_err):
+            _add(band, w_mag, w_err, _DEFAULT_WISE_MAG_ERR)
+
+    # Fallback scan over any additional unrecognized raw payload records (preserves M1 behavior).
+    for payload in payloads_by_plugin.values():
         records = payload.get("records", [])
         if not isinstance(records, list):
             continue
         for rec in records:
             if not isinstance(rec, dict):
                 continue
-            for col, (band, wav_um, f0_mjy) in _BAND_SPECS.items():
-                val = rec.get(col)
-                if band in seen or not isinstance(val, int | float) or isinstance(val, bool):
+            for col, band in (
+                ("phot_g_mean_mag", "GAIA_G"),
+                ("phot_bp_mean_mag", "GAIA_BP"),
+                ("phot_rp_mean_mag", "GAIA_RP"),
+                ("w1mpro", "WISE_W1"),
+                ("w2mpro", "WISE_W2"),
+                ("w3mpro", "WISE_W3"),
+                ("w4mpro", "WISE_W4"),
+            ):
+                if band not in points_by_band:
+                    val = _finite_float(rec.get(col))
+                    if val is not None and (
+                        not band.startswith("WISE_W")
+                        or _is_wise_detection(ph_qual, int(band[-1]) - 1, None)
+                    ):
+                        _add(band, val, None, _DEFAULT_WISE_MAG_ERR)
+
+    return sorted(
+        points_by_band.values(), key=lambda p: (float(p["wavelength_um"]), str(p["band"]))
+    )
+
+
+def _estimate_excess_flux_mjy(
+    candidate: CandidateRecord,
+    phot_points: Sequence[Mapping[str, Any]],
+) -> float:
+    """Estimate mid-infrared W3/W4 excess flux density (mJy) for Hot DOG blend priors."""
+    explicit = _finite_float(candidate.metadata.get("excess_flux_mjy"))
+    if explicit is not None and 1.0e-6 <= explicit <= 1.0e7:
+        return explicit
+
+    by_band = {
+        str(pt["band"]): float(pt["flux_mjy"])
+        for pt in phot_points
+        if "band" in pt and "flux_mjy" in pt
+    }
+    ref_flux = by_band.get("WISE_W1") or by_band.get("2MASS_KS")
+    ref_lam = 3.368 if "WISE_W1" in by_band else (2.159 if "2MASS_KS" in by_band else None)
+
+    excess_candidates: list[float] = []
+    for ir_band, ir_lam in (("WISE_W4", 22.194), ("WISE_W3", 12.082)):
+        ir_flux = by_band.get(ir_band)
+        if ir_flux is None:
+            continue
+        if ref_flux is not None and ref_lam is not None:
+            rj_phot = ref_flux * ((ref_lam / ir_lam) ** 2)
+            excess_candidates.append(max(0.0, ir_flux - rj_phot))
+        else:
+            excess_candidates.append(max(0.0, ir_flux))
+
+    if excess_candidates:
+        best = max(excess_candidates)
+        if best >= 1.0e-4:
+            return min(round(best, 6), 1.0e7)
+    return 0.25
+
+
+def _angular_sep_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
+    r1, d1 = math.radians(ra1), math.radians(dec1)
+    r2, d2 = math.radians(ra2), math.radians(dec2)
+    sin_d = math.sin((d2 - d1) / 2.0)
+    sin_r = math.sin((r2 - r1) / 2.0)
+    a = sin_d * sin_d + math.cos(d1) * math.cos(d2) * sin_r * sin_r
+    c = 2.0 * math.asin(min(1.0, math.sqrt(max(0.0, a))))
+    return math.degrees(c) * 3600.0
+
+
+def _build_astrometry_payload(
+    candidate: CandidateRecord,
+    payloads_by_plugin: Mapping[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Build validated Stage 1B ``astrometry.json`` payload from Gaia DR4 and Vetting records."""
+    meta = candidate.metadata
+    gaia_rec = _first_record(payloads_by_plugin.get("gaia_dr4"))
+    vet_rec = _first_record(payloads_by_plugin.get("vetting"))
+
+    ref_epoch = _finite_float(gaia_rec.get("ref_epoch")) or candidate.epoch_jyear
+    if not (1900.0 <= ref_epoch <= 2100.0):
+        ref_epoch = 2016.0
+
+    pmra = _finite_float(gaia_rec.get("pmra"))
+    if pmra is None:
+        pmra = candidate.pmra_mas_yr
+    pmdec = _finite_float(gaia_rec.get("pmdec"))
+    if pmdec is None:
+        pmdec = candidate.pmdec_mas_yr
+
+    rv = _finite_float(gaia_rec.get("radial_velocity")) or _finite_float(
+        meta.get("radial_velocity_km_s")
+    )
+    if rv is None:
+        simbad = _as_dict(vet_rec.get("simbad"))
+        matches = _as_list(simbad.get("matches"))
+        if matches and isinstance(matches[0], dict):
+            rv = _finite_float(matches[0].get("rvz_radvel"))
+
+    parallax = _finite_float(gaia_rec.get("parallax"))
+    if parallax is None:
+        parallax = _finite_float(meta.get("parallax_mas"))
+    parallax_err = _finite_float(gaia_rec.get("parallax_error"))
+    if parallax_err is None:
+        parallax_err = _finite_float(meta.get("parallax_error_mas"))
+
+    raw_astro: dict[str, Any] = {
+        "epoch_jyear": ref_epoch,
+        "target_epoch_jyear": _ALLWISE_EPOCH_JYEAR,
+    }
+    if pmra is not None and -20000.0 <= pmra <= 20000.0:
+        raw_astro["pmra_mas_yr"] = round(pmra, 6)
+    if pmdec is not None and -20000.0 <= pmdec <= 20000.0:
+        raw_astro["pmdec_mas_yr"] = round(pmdec, 6)
+    if rv is not None and -5000.0 <= rv <= 5000.0:
+        raw_astro["radial_velocity_km_s"] = round(rv, 4)
+    if parallax is not None and -1000.0 <= parallax <= 1000.0:
+        raw_astro["parallax_mas"] = round(parallax, 6)
+    if parallax_err is not None and 0.0 < parallax_err <= 1000.0:
+        raw_astro["parallax_error_mas"] = round(parallax_err, 6)
+
+    for prefix in ("geo", "photogeo"):
+        lo = _finite_float(gaia_rec.get(f"r_lo_{prefix}_pc") or meta.get(f"r_lo_{prefix}_pc"))
+        med = _finite_float(gaia_rec.get(f"r_med_{prefix}_pc") or meta.get(f"r_med_{prefix}_pc"))
+        hi = _finite_float(gaia_rec.get(f"r_hi_{prefix}_pc") or meta.get(f"r_hi_{prefix}_pc"))
+        if (
+            med is not None
+            and med > 0.0
+            and (lo is None or (0.0 < lo <= med))
+            and (hi is None or hi >= med)
+        ):
+            raw_astro[f"r_med_{prefix}_pc"] = round(med, 4)
+            if lo is not None:
+                raw_astro[f"r_lo_{prefix}_pc"] = round(lo, 4)
+            if hi is not None:
+                raw_astro[f"r_hi_{prefix}_pc"] = round(hi, 4)
+
+    validated = AstrometryPayload.model_validate(raw_astro)
+    return validated.model_dump(mode="json", exclude_none=True)
+
+
+def _normalize_wise_cc_flags(raw_val: Any) -> str | None:
+    if raw_val is None:
+        return None
+    text = str(raw_val).strip()
+    if text == "0":
+        return "0000"
+    return text if len(text) == 4 else None
+
+
+def _build_blend_payload(
+    candidate: CandidateRecord,
+    payloads_by_plugin: Mapping[str, dict[str, Any]],
+    phot_points: Sequence[Mapping[str, Any]],
+    astrometry_dict: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build Stage 1B ``blend.json`` mapping Gaia, NEOWISE, Legacy, and Radio diagnostics."""
+    meta = candidate.metadata
+    gaia_payload = payloads_by_plugin.get("gaia_dr4")
+    gaia_rec = _first_record(gaia_payload)
+    neo_rec = _first_record(payloads_by_plugin.get("neowise"))
+    allwise = _as_dict(neo_rec.get("allwise"))
+    leg_rec = _first_record(payloads_by_plugin.get("legacy_dr10"))
+    rad_rec = _first_record(payloads_by_plugin.get("radio_cutout"))
+
+    n_gaia_neighbors = _finite_int(gaia_rec.get("neighbor_count_3arcsec"))
+    if n_gaia_neighbors is None:
+        recs = gaia_payload.get("records", []) if isinstance(gaia_payload, Mapping) else []
+        n_gaia_neighbors = max(0, len(recs) - 1) if isinstance(recs, list) else 0
+    n_gaia_neighbors = max(0, n_gaia_neighbors)
+
+    centroid_offset = _finite_float(meta.get("centroid_offset_arcsec"))
+    if centroid_offset is None:
+        aw_ra = _finite_float(allwise.get("ra"))
+        aw_dec = _finite_float(allwise.get("dec"))
+        if aw_ra is not None and aw_dec is not None:
+            g_ra = _finite_float(gaia_rec.get("ra")) or candidate.ra_deg
+            g_dec = _finite_float(gaia_rec.get("dec")) or candidate.dec_deg
+            epoch = _finite_float(astrometry_dict.get("epoch_jyear")) or candidate.epoch_jyear
+            pmra = _finite_float(astrometry_dict.get("pmra_mas_yr")) or 0.0
+            pmdec = _finite_float(astrometry_dict.get("pmdec_mas_yr")) or 0.0
+            prop = propagate_epoch(
+                EpochPropagationInput(
+                    ra_deg=g_ra % 360.0,
+                    dec_deg=max(-90.0, min(90.0, g_dec)),
+                    epoch_jyear=epoch,
+                    target_epoch_jyear=_ALLWISE_EPOCH_JYEAR,
+                    pmra_mas_yr=pmra,
+                    pmdec_mas_yr=pmdec,
+                )
+            )
+            sep = _angular_sep_arcsec(prop.ra_deg, prop.dec_deg, aw_ra, aw_dec)
+            centroid_offset = round(min(max(0.0, sep), 600.0), 4)
+        else:
+            centroid_offset = 0.0
+
+    blend: dict[str, Any] = {
+        "excess_flux_mjy": _estimate_excess_flux_mjy(candidate, phot_points),
+        "beam_fwhm_arcsec": 12.0,
+        "centroid_offset_arcsec": min(max(0.0, centroid_offset), 600.0),
+        "astrometric_sigma_arcsec": 1.0,
+        "n_gaia_neighbors": n_gaia_neighbors,
+    }
+
+    # Sub-arcsec / arcsec PSF Hot DOG deblending resolution from optical/NIR waterfall.
+    deblend_res = _finite_float(leg_rec.get("deblending_resolution_arcsec"))
+    if deblend_res is not None and 0.0 < deblend_res <= 60.0:
+        blend["deblending_resolution_arcsec"] = round(deblend_res, 4)
+
+    # AllWISE contamination, extension, moon, and 2-arcmin W4 cirrus diagnostics.
+    cc_flags = _normalize_wise_cc_flags(
+        neo_rec.get("cc_flags") or allwise.get("cc_flags") or meta.get("cc_flags")
+    )
+    if cc_flags is not None:
+        blend["wise_cc_flags"] = cc_flags
+
+    ext_flg = _finite_int(
+        neo_rec.get("ext_flg")
+        if neo_rec.get("ext_flg") is not None
+        else (
+            allwise.get("ext_flg") if allwise.get("ext_flg") is not None else meta.get("ext_flag")
+        )
+    )
+    if ext_flg is not None and 0 <= ext_flg <= 5:
+        blend["wise_ext_flg"] = ext_flg
+
+    moon_raw = neo_rec.get("moon_lev") or allwise.get("moon_lev")
+    if isinstance(moon_raw, str) and len(moon_raw.strip()) == 4:
+        blend["wise_moon_lev"] = moon_raw.strip()
+
+    cirrus_var = _finite_float(neo_rec.get("w4_cirrus_2arcmin_variance"))
+    if cirrus_var is None:
+        cirrus_node = neo_rec.get("w4_cirrus_2arcmin")
+        if isinstance(cirrus_node, dict):
+            cirrus_var = _finite_float(cirrus_node.get("variance"))
+    if cirrus_var is not None and cirrus_var >= 0.0:
+        blend["wise_w4_cirrus_var"] = round(cirrus_var, 6)
+
+    # Gaia DR4 RUWE, IPD multi-peak, NSS binary orbit, and 3/10 arcsec neighbor flux ratios.
+    ruwe = _finite_float(gaia_rec.get("ruwe"))
+    if ruwe is None:
+        ruwe = _finite_float(meta.get("ruwe"))
+    if ruwe is not None and ruwe >= 0.0:
+        blend["gaia_ruwe"] = round(ruwe, 6)
+
+    ipd = _finite_float(gaia_rec.get("ipd_frac_multi_peak"))
+    if ipd is None:
+        ipd = _finite_float(meta.get("ipd_frac_multi_peak"))
+    if ipd is not None and 0.0 <= ipd <= 100.0:
+        blend["gaia_ipd_frac_multi_peak"] = round(ipd, 6)
+
+    if "has_nss_two_body_orbit" in gaia_rec:
+        blend["gaia_nss_two_body_orbit"] = bool(gaia_rec["has_nss_two_body_orbit"])
+
+    nb3 = _finite_float(gaia_rec.get("neighbor_flux_ratio_3arcsec"))
+    if nb3 is not None and nb3 >= 0.0:
+        blend["gaia_neighbor_3arcsec_flux_ratio"] = round(nb3, 6)
+
+    nb10 = _finite_float(gaia_rec.get("neighbor_flux_ratio_10arcsec"))
+    if nb10 is not None and nb10 >= 0.0:
+        blend["gaia_neighbor_10arcsec_flux_ratio"] = round(nb10, 6)
+
+    # Radio 12-arcsec peak SNR and flux density (mJy) for AUTO_MIMIC_RADIO_AGN.
+    radio_snr = _finite_float(rad_rec.get("peak_snr"))
+    if radio_snr is not None:
+        blend["radio_peak_snr"] = round(max(0.0, radio_snr), 4)
+
+    peak_jy = _finite_float(rad_rec.get("peak_flux_jy"))
+    if peak_jy is not None:
+        blend["radio_flux_mjy"] = round(max(0.0, peak_jy * 1000.0), 6)
+
+    if "radio_detected_5sigma" in rad_rec:
+        blend["radio_agn_detected"] = bool(rad_rec["radio_detected_5sigma"])
+
+    return blend
+
+
+def _crop_2d_around_target(
+    image: np.ndarray,
+    header: fits.Header | None,
+    candidate: CandidateRecord,
+    *,
+    max_side_px: int = MAX_CUTOUT_SIDE_PX,
+) -> np.ndarray:
+    ny, nx = image.shape
+    if ny <= max_side_px and nx <= max_side_px:
+        return image
+
+    cx, cy = (nx - 1) / 2.0, (ny - 1) / 2.0
+    if header is not None:
+        try:
+            cel = WCS(header).celestial
+            if cel.has_celestial:
+                px, py = cel.all_world2pix(candidate.ra_deg, candidate.dec_deg, 0)
+                px_f, py_f = float(px), float(py)
+                if (
+                    math.isfinite(px_f)
+                    and math.isfinite(py_f)
+                    and 0.0 <= px_f < nx
+                    and 0.0 <= py_f < ny
+                ):
+                    cx, cy = px_f, py_f
+        except Exception:
+            pass
+
+    side_y = min(ny, max_side_px)
+    side_x = min(nx, max_side_px)
+    y0 = min(max(0, round(cy) - side_y // 2), ny - side_y)
+    x0 = min(max(0, round(cx) - side_x // 2), nx - side_x)
+    return image[y0 : y0 + side_y, x0 : x0 + side_x]
+
+
+def _stage_cutout_fits_fz(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    band: str,
+    candidate: CandidateRecord,
+) -> bool:
+    """Convert or copy ``src_path`` into a valid 2-D ``<= 256 x 256`` ``.fits.fz`` cutout."""
+    if not src_path.is_file():
+        return False
+
+    # Fast path: pre-staged .fits.fz files that already pass Plane B load_cutout invariants.
+    if src_path.name.endswith(CUTOUT_SUFFIX):
+        try:
+            arr = load_cutout(src_path)
+            if np.any(np.isfinite(arr)):
+                shutil.copy2(src_path, dst_path)
+                return True
+        except Exception:
+            pass
+
+    try:
+        with fits.open(src_path, memmap=False) as hdul:
+            raw_data: np.ndarray | None = None
+            raw_header: fits.Header | None = None
+            for hdu in hdul:
+                data = getattr(hdu, "data", None)
+                if data is None:
                     continue
-                flux = _mag_to_mjy(float(val), f0_mjy)
-                if flux > 0.0:
-                    points.append(
-                        {
-                            "band": band,
-                            "wavelength_um": wav_um,
-                            "flux_mjy": round(flux, 6),
-                            "flux_err_mjy": round(max(1e-6, flux * 0.05), 6),
-                        }
-                    )
-                    seen.add(band)
-    return points
+                arr = np.asarray(data, dtype=np.float64)
+                if arr.size == 0:
+                    continue
+                raw_data = arr
+                raw_header = hdu.header
+                break
+    except Exception:
+        return False
+
+    if raw_data is None:
+        return False
+
+    plane = raw_data
+    while plane.ndim > 2 and plane.shape[0] == 1:
+        plane = plane[0]
+    while plane.ndim > 3:
+        plane = plane[0]
+    if plane.ndim == 3:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)
+            plane = np.nanmean(plane, axis=0)
+    if plane.ndim != 2 or plane.size == 0 or not np.any(np.isfinite(plane)):
+        return False
+
+    cropped = _crop_2d_around_target(plane, raw_header, candidate)
+    out_arr = np.ascontiguousarray(cropped, dtype=np.float32)
+
+    hdr = fits.Header()
+    hdr["BAND"] = band[:68]
+    hdr["CANDID"] = candidate.candidate_id[:68]
+    comp = fits.CompImageHDU(
+        data=out_arr,
+        header=hdr,
+        compression_type="GZIP_2",
+        quantize_level=0.0,
+    )
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    fits.HDUList([fits.PrimaryHDU(), comp]).writeto(dst_path, overwrite=True, checksum=False)
+    return True
+
+
+def _strip_cutout_stem(name: str, candidate_id: str) -> str:
+    base = Path(name).name
+    if base.endswith(CUTOUT_SUFFIX):
+        stem = base[: -len(CUTOUT_SUFFIX)]
+    elif base.lower().endswith(".fits"):
+        stem = base[:-5]
+    else:
+        stem = Path(base).stem
+    prefix = f"{candidate_id}_"
+    if stem.startswith(prefix) and len(stem) > len(prefix):
+        stem = stem[len(prefix) :]
+    return stem.strip().lower().replace("-", "_")
+
+
+def _resolve_band_for_artifact(
+    plugin_name: str,
+    art_key: str,
+    record: Mapping[str, Any],
+    candidate_id: str,
+) -> str:
+    """Map Stage 1A artifact keys into ``guardrails/cutouts.py`` 3x2 contact-sheet band names."""
+    key = art_key.strip().lower()
+    if plugin_name == "legacy_dr10":
+        if key == "euclid_fits":
+            return "euclid_vis"
+        if key == "optical_fits":
+            opt_tier = str(record.get("optical_tier") or "").strip().lower()
+            if opt_tier == "legacy_dr10":
+                return "ls_dr10"
+            if opt_tier in ("decaps2", "panstarrs1"):
+                return opt_tier
+            return "optical"
+        if key == "residual_fits":
+            return "ls_dr10_resid"
+        if key == "nir_fits":
+            nir_tier = str(record.get("nir_tier") or "").strip().lower()
+            if nir_tier in ("vhs", "ukidss"):
+                return f"{nir_tier}_nir"
+            return "nir"
+
+    if plugin_name == "radio_cutout":
+        if key == "radio_fits":
+            prim = str(record.get("primary_survey") or "").strip().lower()
+            return prim if prim in ("vlass", "racs", "lotss") else "radio"
+        for tag in ("vlass", "racs", "lotss"):
+            if tag in key:
+                return tag
+
+    stem = _strip_cutout_stem(art_key, candidate_id)
+    if stem == "legacy_dr10":
+        return "ls_dr10"
+    if stem == "legacy_dr10_resid":
+        return "ls_dr10_resid"
+    if stem == "euclid_dr1":
+        return "euclid_vis"
+    return stem or "optical"
+
+
+def _stage_candidate_cutouts(
+    candidate: CandidateRecord,
+    cand_in: Path,
+    payloads_by_plugin: Mapping[str, dict[str, Any]],
+    artifact_store: ArtifactStore,
+    run_id: str,
+) -> None:
+    """Stage all multi-survey FITS/FITS.FZ cutouts into ``cand_in`` using canonical band names."""
+    staged_sources: set[Path] = set()
+    staged_bands: set[str] = set()
+
+    for plugin_name in SURVEY_STAGE_ORDER:
+        payload = payloads_by_plugin.get(plugin_name)
+        if not isinstance(payload, Mapping):
+            continue
+        rec = _first_record(payload)
+        artifacts = payload.get("artifacts")
+        if not isinstance(artifacts, Mapping):
+            continue
+
+        # Order canonical keys before generic alias keys so primary band names win deduplication.
+        ordered_items = sorted(
+            artifacts.items(),
+            key=lambda kv: (
+                0
+                if str(kv[0]) in ("euclid_fits", "optical_fits", "residual_fits", "nir_fits")
+                or any(t in str(kv[0]).lower() for t in ("vlass", "racs", "lotss"))
+                else 1,
+                str(kv[0]),
+            ),
+        )
+        for art_key, art_path in ordered_items:
+            src = Path(str(art_path))
+            if not src.is_file():
+                continue
+            resolved_src = src.resolve()
+            if resolved_src in staged_sources:
+                continue
+            band = _resolve_band_for_artifact(
+                plugin_name, str(art_key), rec, candidate.candidate_id
+            )
+            if band in staged_bands:
+                continue
+            dst = cand_in / f"{band}{CUTOUT_SUFFIX}"
+            if _stage_cutout_fits_fz(resolved_src, dst, band=band, candidate=candidate):
+                staged_sources.add(resolved_src)
+                staged_bands.add(band)
+
+    # Preserve any pre-staged cutouts in runs/<run_id>/<cand>/raw/*.fits(.fz).
+    if isinstance(artifact_store, LocalArtifactStore):
+        raw_dir = artifact_store.root / run_id / candidate.candidate_id / "raw"
+        if raw_dir.is_dir():
+            for raw_fits in sorted(raw_dir.glob("*.fits*")):
+                if not (
+                    raw_fits.name.endswith(CUTOUT_SUFFIX) or raw_fits.name.lower().endswith(".fits")
+                ):
+                    continue
+                resolved_src = raw_fits.resolve()
+                if resolved_src in staged_sources:
+                    continue
+                band = _strip_cutout_stem(raw_fits.name, candidate.candidate_id)
+                if not band or band in staged_bands:
+                    continue
+                dst = cand_in / f"{band}{CUTOUT_SUFFIX}"
+                if _stage_cutout_fits_fz(resolved_src, dst, band=band, candidate=candidate):
+                    staged_sources.add(resolved_src)
+                    staged_bands.add(band)
+
+
+def _enrich_candidate_metadata(
+    candidate: CandidateRecord,
+    payloads_by_plugin: Mapping[str, dict[str, Any]],
+) -> CandidateRecord:
+    """Attach compact JSON-safe vetting and NEOWISE variability summaries to ``CandidateRecord``."""
+    neo_rec = _first_record(payloads_by_plugin.get("neowise"))
+    vet_rec = _first_record(payloads_by_plugin.get("vetting"))
+    if not neo_rec and not vet_rec:
+        return candidate
+
+    meta = dict(candidate.metadata)
+    if neo_rec:
+        variability: dict[str, Any] = {}
+        for key in (
+            "w1_reduced_chi2",
+            "w2_reduced_chi2",
+            "w1_slope_mag_yr",
+            "w2_slope_mag_yr",
+            "stetson_j_w1_w2",
+        ):
+            val = _finite_float(neo_rec.get(key))
+            if val is not None:
+                variability[key] = round(val, 6)
+        if "comotion_gate_passed" in neo_rec:
+            variability["comotion_gate_passed"] = bool(neo_rec["comotion_gate_passed"])
+        comotion = neo_rec.get("comotion")
+        if isinstance(comotion, dict) and comotion.get("comotion_consistent") is not None:
+            variability["comotion_consistent"] = bool(comotion["comotion_consistent"])
+        if variability:
+            meta["neowise_summary"] = variability
+
+    if vet_rec:
+        meta["vetting_summary"] = {
+            "xray_detected": bool(vet_rec.get("xray_detected", False)),
+            "simbad_main_id": vet_rec.get("simbad_main_id"),
+            "simbad_otypes": list(vet_rec.get("simbad_otypes") or []),
+            "is_vsx_variable": bool(vet_rec.get("is_vsx_variable", False)),
+            "skybot_solar_system_hit": bool(vet_rec.get("skybot_solar_system_hit", False)),
+            "ads_bibcodes": list(vet_rec.get("ads_bibcodes") or []),
+        }
+
+    return candidate.model_copy(update={"metadata": meta})
 
 
 def stage_plane_b_batch(
@@ -93,64 +881,54 @@ def stage_plane_b_batch(
     input_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    staged_candidates: list[CandidateRecord] = []
     for cand in candidates:
         cand_in = input_dir / cand.candidate_id
         cand_in.mkdir(parents=True, exist_ok=True)
 
-        raw_payloads: list[dict[str, Any]] = []
-        n_gaia_neighbors = 0
-        for plugin in ("gaia_dr4", "neowise", "legacy_dr10", "radio_cutout"):
+        payloads_by_plugin: dict[str, dict[str, Any]] = {}
+        for plugin in SURVEY_STAGE_ORDER:
             payload = _read_raw_payload(artifact_store, run_id, cand.candidate_id, plugin)
-            if payload is None:
-                continue
-            raw_payloads.append(payload)
-            if plugin == "gaia_dr4":
-                recs = payload.get("records", [])
-                if isinstance(recs, list):
-                    n_gaia_neighbors = max(0, len(recs) - 1)
-            artifacts = payload.get("artifacts", {})
-            if isinstance(artifacts, dict):
-                for art_name, art_path in artifacts.items():
-                    src = Path(str(art_path))
-                    if src.is_file() and str(art_name).endswith(CUTOUT_SUFFIX):
-                        shutil.copy2(src, cand_in / Path(str(art_name)).name)
+            if payload is not None:
+                payloads_by_plugin[plugin] = payload
 
-        # Preserve any pre-staged cutouts in runs/<run_id>/<cand>/raw/*.fits.fz.
-        if isinstance(artifact_store, LocalArtifactStore):
-            raw_dir = artifact_store.root / run_id / cand.candidate_id / "raw"
-            if raw_dir.is_dir():
-                for fz in sorted(raw_dir.glob(f"*{CUTOUT_SUFFIX}")):
-                    shutil.copy2(fz, cand_in / fz.name)
+        _stage_candidate_cutouts(cand, cand_in, payloads_by_plugin, artifact_store, run_id)
 
+        phot_points = _extract_photometry_from_surveys(cand, payloads_by_plugin)
         phot_path = cand_in / PHOTOMETRY_FILE
-        if not phot_path.exists():
-            phot_points = _extract_photometry(raw_payloads)
-            if phot_points:
-                phot_path.write_text(
-                    json.dumps(
-                        {"photometry": phot_points}, allow_nan=False, sort_keys=True, indent=2
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
+        if not phot_path.exists() and phot_points:
+            phot_payload: dict[str, Any] = {
+                "compare_mimic_models": len(phot_points) >= 5,
+                "photometry": phot_points,
+            }
+            phot_path.write_text(
+                json.dumps(phot_payload, allow_nan=False, sort_keys=True, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+        astrometry_dict = _build_astrometry_payload(cand, payloads_by_plugin)
+        astro_path = cand_in / ASTROMETRY_FILE
+        if not astro_path.exists():
+            astro_path.write_text(
+                json.dumps(astrometry_dict, allow_nan=False, sort_keys=True, indent=2) + "\n",
+                encoding="utf-8",
+            )
 
         blend_path = cand_in / BLEND_FILE
         if not blend_path.exists():
-            blend_payload = {
-                "excess_flux_mjy": float(cand.metadata.get("excess_flux_mjy", 0.25)),
-                "beam_fwhm_arcsec": 12.0,
-                "centroid_offset_arcsec": float(cand.metadata.get("centroid_offset_arcsec", 0.0)),
-                "astrometric_sigma_arcsec": 1.0,
-                "n_gaia_neighbors": n_gaia_neighbors,
-            }
+            blend_payload = _build_blend_payload(
+                cand, payloads_by_plugin, phot_points, astrometry_dict
+            )
             blend_path.write_text(
                 json.dumps(blend_payload, allow_nan=False, sort_keys=True, indent=2) + "\n",
                 encoding="utf-8",
             )
 
+        staged_candidates.append(_enrich_candidate_metadata(cand, payloads_by_plugin))
+
     request = SandboxBatchRequest(
         run_id=run_id,
-        candidates=candidates,
+        candidates=staged_candidates,
         input_dir=str(input_dir),
         output_dir=str(output_dir),
         falsifiers=list(falsifiers or []),

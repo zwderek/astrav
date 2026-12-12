@@ -1,4 +1,4 @@
-"""Memory-mapped ``.fits.fz`` cutout metrics and OO Matplotlib contact sheets.
+"""Memory-mapped ``.fits.fz`` cutout metrics, ``photutils`` residual detection, and contact sheets.
 
 Hygiene rules (16 GB host, read-only air-gapped container):
 
@@ -11,14 +11,21 @@ Hygiene rules (16 GB host, read-only air-gapped container):
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+import warnings
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any, Literal
 
 import numpy as np
 import numpy.typing as npt
 from astropy.io import fits
+from astropy.stats import sigma_clipped_stats
+from matplotlib.axes import Axes
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
+from photutils.detection import DAOStarFinder
+from photutils.segmentation import SourceCatalog, detect_sources
+from photutils.utils.exceptions import NoDetectionsWarning
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from astrav.core.schemas import CandidateRecord, FalsifierOutput
@@ -28,6 +35,17 @@ from astrav.guardrails import CUTOUT_SUFFIX
 FloatArray = npt.NDArray[np.float64]
 
 MAX_CUTOUT_SIDE_PX = 256
+MAX_CONTACT_SHEET_PX = 1024
+DEFAULT_CONTACT_SHEET_WIDTH_PX = 960
+DEFAULT_CONTACT_SHEET_HEIGHT_PX = 640
+CONTACT_SHEET_PANELS: tuple[str, ...] = (
+    "Optical",
+    "Residual/NIR",
+    "unWISE W1/W2",
+    "W3/W4",
+    "Radio",
+    "SED",
+)
 MAD_TO_SIGMA = 1.482602218505602
 NOISE_FLOOR = 1e-12
 
@@ -121,6 +139,35 @@ class CutoutMetrics(BaseModel):
     def as_metric_dict(self, prefix: str = "") -> dict[str, float]:
         """Flatten to ``{prefix + field: float}`` for ``FalsifierOutput.metrics``."""
         return {f"{prefix}{key}": float(value) for key, value in self.model_dump().items()}
+
+
+class ResidualDetection(BaseModel):
+    """One off-source residual detection returned by ``photutils``."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    x_px: float
+    y_px: float
+    offset_px: float = Field(ge=0.0)
+    peak_value: float
+    peak_snr: float = Field(ge=0.0)
+    detector: Literal["daostarfinder", "segmentation"]
+
+
+class OffSourceResidualResult(BaseModel):
+    """Deterministic ``photutils`` off-source residual detection summary."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    n_off_source_detections: int = Field(ge=0)
+    max_off_source_snr: float = Field(ge=0.0)
+    min_off_source_offset_px: float | None = Field(default=None, ge=0.0)
+    background_median: float
+    background_std: float = Field(ge=0.0)
+    exclusion_radius_px: float = Field(ge=0.0)
+    threshold_nsigma: float = Field(gt=0.0)
+    has_off_source_residual: bool
+    detections: list[ResidualDetection] = Field(default_factory=list)
 
 
 def _count_secondary_peaks(
@@ -223,6 +270,157 @@ def compute_cutout_metrics(
     )
 
 
+def detect_off_source_residuals(
+    image: npt.ArrayLike,
+    *,
+    fwhm_px: float = 3.0,
+    threshold_nsigma: float = 5.0,
+    exclusion_radius_px: float = 3.0,
+    search_radius_px: float | None = None,
+    min_npixels: int = 4,
+    center_xy: tuple[float, float] | None = None,
+) -> OffSourceResidualResult:
+    """Detect off-source residual sources in a 2-D cutout with ``photutils``.
+
+    Combines ``photutils.detection.DAOStarFinder`` (point-like residuals) and
+    ``photutils.segmentation.detect_sources`` + ``SourceCatalog`` (extended residuals).
+    """
+    if fwhm_px <= 0.0:
+        msg = f"fwhm_px must be > 0, got {fwhm_px!r}"
+        raise CutoutError(msg)
+    if threshold_nsigma <= 0.0:
+        msg = f"threshold_nsigma must be > 0, got {threshold_nsigma!r}"
+        raise CutoutError(msg)
+    if exclusion_radius_px < 0.0:
+        msg = f"exclusion_radius_px must be >= 0, got {exclusion_radius_px!r}"
+        raise CutoutError(msg)
+
+    data = np.array(image, dtype=np.float64, copy=True)
+    if data.ndim != 2 or data.size == 0:
+        msg = f"Residual image must be a non-empty 2-D array, got shape {data.shape}"
+        raise CutoutError(msg)
+    ny, nx = data.shape
+    finite = np.isfinite(data)
+    if not np.any(finite):
+        return OffSourceResidualResult(
+            n_off_source_detections=0,
+            max_off_source_snr=0.0,
+            min_off_source_offset_px=None,
+            background_median=0.0,
+            background_std=0.0,
+            exclusion_radius_px=exclusion_radius_px,
+            threshold_nsigma=threshold_nsigma,
+            has_off_source_residual=False,
+        )
+    fill = float(np.median(data[finite]))
+    data[~finite] = fill
+
+    _, bg_median_raw, bg_std_raw = sigma_clipped_stats(data, sigma=3.0, maxiters=5)
+    bg_median = float(bg_median_raw) if math.isfinite(float(bg_median_raw)) else fill
+    mad_std = float(np.median(np.abs(data - bg_median)) * MAD_TO_SIGMA)
+    bg_std = float(bg_std_raw) if math.isfinite(float(bg_std_raw)) else mad_std
+    noise = bg_std if bg_std > NOISE_FLOOR else mad_std
+    residual = data - bg_median
+
+    if noise <= NOISE_FLOOR:
+        return OffSourceResidualResult(
+            n_off_source_detections=0,
+            max_off_source_snr=0.0,
+            min_off_source_offset_px=None,
+            background_median=bg_median,
+            background_std=max(0.0, noise),
+            exclusion_radius_px=exclusion_radius_px,
+            threshold_nsigma=threshold_nsigma,
+            has_off_source_residual=False,
+        )
+
+    cx, cy = center_xy if center_xy is not None else ((nx - 1) / 2.0, (ny - 1) / 2.0)
+    threshold = threshold_nsigma * noise
+    detections: list[ResidualDetection] = []
+
+    def _in_annulus(offset: float) -> bool:
+        if offset <= exclusion_radius_px:
+            return False
+        return search_radius_px is None or offset <= search_radius_px
+
+    finder = DAOStarFinder(fwhm=fwhm_px, threshold=threshold, exclude_border=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=NoDetectionsWarning)
+        dao_table = finder(residual)
+    if dao_table is not None:
+        x_col = "x_centroid" if "x_centroid" in dao_table.colnames else "xcentroid"
+        y_col = "y_centroid" if "y_centroid" in dao_table.colnames else "ycentroid"
+        for row in dao_table:
+            x_val = float(row[x_col])
+            y_val = float(row[y_col])
+            peak_val = float(row["peak"])
+            if not (math.isfinite(x_val) and math.isfinite(y_val) and math.isfinite(peak_val)):
+                continue
+            offset = math.hypot(x_val - cx, y_val - cy)
+            if not _in_annulus(offset):
+                continue
+            peak_snr = max(0.0, peak_val / noise)
+            if peak_snr < threshold_nsigma:
+                continue
+            detections.append(
+                ResidualDetection(
+                    x_px=x_val,
+                    y_px=y_val,
+                    offset_px=offset,
+                    peak_value=peak_val,
+                    peak_snr=peak_snr,
+                    detector="daostarfinder",
+                )
+            )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=NoDetectionsWarning)
+        segm = detect_sources(residual, threshold=threshold, n_pixels=max(1, min_npixels))
+    if segm is not None:
+        catalog = SourceCatalog(residual, segm)
+        for src in catalog:
+            x_attr = getattr(src, "x_centroid", None)
+            y_attr = getattr(src, "y_centroid", None)
+            x_val = float(x_attr if x_attr is not None else src.xcentroid)
+            y_val = float(y_attr if y_attr is not None else src.ycentroid)
+            peak_val = float(src.max_value)
+            if not (math.isfinite(x_val) and math.isfinite(y_val) and math.isfinite(peak_val)):
+                continue
+            offset = math.hypot(x_val - cx, y_val - cy)
+            if not _in_annulus(offset):
+                continue
+            if any(math.hypot(x_val - d.x_px, y_val - d.y_px) <= fwhm_px for d in detections):
+                continue
+            peak_snr = max(0.0, peak_val / noise)
+            if peak_snr < threshold_nsigma:
+                continue
+            detections.append(
+                ResidualDetection(
+                    x_px=x_val,
+                    y_px=y_val,
+                    offset_px=offset,
+                    peak_value=peak_val,
+                    peak_snr=peak_snr,
+                    detector="segmentation",
+                )
+            )
+
+    detections.sort(key=lambda d: (-d.peak_snr, d.offset_px, d.x_px, d.y_px))
+    max_snr = detections[0].peak_snr if detections else 0.0
+    min_offset = min((d.offset_px for d in detections), default=None)
+    return OffSourceResidualResult(
+        n_off_source_detections=len(detections),
+        max_off_source_snr=max_snr,
+        min_off_source_offset_px=min_offset,
+        background_median=bg_median,
+        background_std=noise,
+        exclusion_radius_px=exclusion_radius_px,
+        threshold_nsigma=threshold_nsigma,
+        has_off_source_residual=bool(detections),
+        detections=detections,
+    )
+
+
 def run_cutout_metrics_tool(inp: CutoutMetricsInput) -> CutoutMetrics:
     """``ToolSpec`` handler for ``cutout_aperture_metrics`` on one local file."""
     return compute_cutout_metrics(
@@ -234,47 +432,285 @@ def run_cutout_metrics_tool(inp: CutoutMetricsInput) -> CutoutMetrics:
     )
 
 
+def _match_panel(
+    cutouts: Mapping[str, npt.ArrayLike],
+    exact_keys: tuple[str, ...],
+    priority_tokens: tuple[str, ...],
+    *,
+    exclude_tokens: tuple[str, ...] = (),
+) -> tuple[str, npt.ArrayLike] | None:
+    """Deterministically pick the highest-priority cutout matching a contact-sheet panel."""
+    lowered = {k.strip().lower(): k for k in sorted(cutouts)}
+    for key in exact_keys:
+        if key in lowered:
+            orig = lowered[key]
+            return orig, cutouts[orig]
+    for token in priority_tokens:
+        for low_key, orig in lowered.items():
+            if any(ex in low_key for ex in exclude_tokens):
+                continue
+            if token in low_key:
+                return orig, cutouts[orig]
+    return None
+
+
+def _select_panel_cutouts(
+    cutouts: Mapping[str, npt.ArrayLike],
+) -> dict[str, tuple[str, npt.ArrayLike] | None]:
+    """Map arbitrary cutout band names into the 5 imaging panels of the 3x2 contact sheet."""
+    return {
+        "Optical": _match_panel(
+            cutouts,
+            exact_keys=("optical", "euclid_vis", "euclid_ie", "ls_dr10", "legacy_dr10", "legacy_r"),
+            priority_tokens=(
+                "euclid_vis",
+                "euclid_ie",
+                "hst",
+                "ls_dr10",
+                "legacy",
+                "decaps",
+                "ps1",
+                "panstarrs",
+                "sdss",
+                "optical",
+            ),
+            exclude_tokens=("resid",),
+        ),
+        "Residual/NIR": _match_panel(
+            cutouts,
+            exact_keys=(
+                "residual/nir",
+                "ls_dr10_resid",
+                "legacy_resid",
+                "optical_resid",
+                "residual",
+                "resid",
+                "nir",
+            ),
+            priority_tokens=(
+                "resid",
+                "jwst",
+                "euclid_nisp",
+                "euclid_j",
+                "euclid_h",
+                "euclid_y",
+                "vhs",
+                "ukidss",
+                "2mass",
+                "nir",
+            ),
+        ),
+        "unWISE W1/W2": _match_panel(
+            cutouts,
+            exact_keys=("unwise w1/w2", "unwise_w1", "unwise_w2", "wise_w1", "wise_w2", "w1", "w2"),
+            priority_tokens=(
+                "unwise_w1",
+                "wise_w1",
+                "neowise_w1",
+                "unwise_w2",
+                "wise_w2",
+                "w1",
+                "w2",
+            ),
+        ),
+        "W3/W4": _match_panel(
+            cutouts,
+            exact_keys=("w3/w4", "wise_w4", "wise_w3", "allwise_w4", "allwise_w3", "w4", "w3"),
+            priority_tokens=("wise_w4", "allwise_w4", "w4", "wise_w3", "allwise_w3", "w3"),
+        ),
+        "Radio": _match_panel(
+            cutouts,
+            exact_keys=("radio", "vlass", "racs", "lotss"),
+            priority_tokens=("vlass", "racs", "lotss", "radio", "first", "nvss"),
+        ),
+    }
+
+
+def _draw_no_data(axes: Axes, panel_title: str) -> None:
+    """Render an explicit ``NO DATA`` placeholder panel."""
+    axes.set_facecolor("#eceff4")
+    axes.text(
+        0.5,
+        0.5,
+        "NO DATA",
+        ha="center",
+        va="center",
+        fontsize=11,
+        fontweight="bold",
+        color="#4c566a",
+        transform=axes.transAxes,
+    )
+    axes.set_title(panel_title, fontsize=9)
+    axes.set_xticks([])
+    axes.set_yticks([])
+
+
+def _draw_image_panel(axes: Axes, panel_title: str, band: str, pixels: npt.ArrayLike) -> None:
+    """Render one 2-D FITS image panel with percentile stretch and crosshair."""
+    image = np.asarray(pixels, dtype=np.float64)
+    if image.ndim != 2 or image.size == 0:
+        _draw_no_data(axes, panel_title)
+        return
+    finite = image[np.isfinite(image)]
+    if finite.size == 0:
+        _draw_no_data(axes, panel_title)
+        return
+    low = float(np.percentile(finite, 1.0))
+    high = float(np.percentile(finite, 99.5))
+    if high <= low:
+        high = low + 1.0
+    axes.imshow(
+        image,
+        origin="lower",
+        cmap="gray",
+        vmin=low,
+        vmax=high,
+        interpolation="nearest",
+    )
+    ny, nx = image.shape
+    cx, cy = (nx - 1) / 2.0, (ny - 1) / 2.0
+    axes.plot(cx, cy, marker="+", color="#ff4d4f", markersize=7, markeredgewidth=0.9)
+    label = (
+        panel_title if band.strip().lower() == panel_title.lower() else f"{panel_title} ({band})"
+    )
+    axes.set_title(label, fontsize=8.5)
+    axes.set_xticks([])
+    axes.set_yticks([])
+
+
+def _draw_sed_panel(
+    axes: Axes,
+    sed_points: Sequence[Mapping[str, Any]] | None,
+    sed_models: Mapping[str, tuple[Sequence[float], Sequence[float]]] | None,
+) -> None:
+    """Render the log-log broadband SED panel or an explicit ``NO DATA`` placeholder."""
+    if not sed_points:
+        _draw_no_data(axes, "SED")
+        return
+    lams: list[float] = []
+    fluxes: list[float] = []
+    errs: list[float] = []
+    for pt in sed_points:
+        lam_raw = pt.get("wavelength_um")
+        flux_raw = pt.get("flux_mjy")
+        err_raw = pt.get("flux_err_mjy", 0.0)
+        if not isinstance(lam_raw, int | float) or not isinstance(flux_raw, int | float):
+            continue
+        lam_v = float(lam_raw)
+        flux_v = float(flux_raw)
+        err_v = float(err_raw) if isinstance(err_raw, int | float) else 0.0
+        if not (math.isfinite(lam_v) and math.isfinite(flux_v) and lam_v > 0.0 and flux_v > 0.0):
+            continue
+        lams.append(lam_v)
+        fluxes.append(flux_v)
+        errs.append(err_v if (math.isfinite(err_v) and err_v > 0.0) else 0.0)
+
+    if not lams:
+        _draw_no_data(axes, "SED")
+        return
+
+    order = np.argsort(np.asarray(lams, dtype=np.float64))
+    lam_arr = np.asarray(lams, dtype=np.float64)[order]
+    flux_arr = np.asarray(fluxes, dtype=np.float64)[order]
+    err_arr = np.asarray(errs, dtype=np.float64)[order]
+    clipped_err = np.minimum(err_arr, 0.9 * flux_arr)
+
+    axes.set_facecolor("#ffffff")
+    axes.errorbar(
+        lam_arr,
+        flux_arr,
+        yerr=clipped_err if np.any(clipped_err > 0.0) else None,
+        fmt="o",
+        color="#1f77b4",
+        markersize=3.5,
+        linewidth=0.8,
+        capsize=2.0,
+        label="Obs",
+    )
+    if sed_models:
+        palette = ("#d62728", "#2ca02c", "#9467bd", "#ff7f0e")
+        for idx, (model_name, (m_lam, m_flux)) in enumerate(sorted(sed_models.items())):
+            ml = np.asarray(m_lam, dtype=np.float64)
+            mf = np.asarray(m_flux, dtype=np.float64)
+            valid = np.isfinite(ml) & np.isfinite(mf) & (ml > 0.0) & (mf > 0.0)
+            if np.any(valid):
+                axes.plot(
+                    ml[valid],
+                    mf[valid],
+                    linewidth=1.0,
+                    color=palette[idx % len(palette)],
+                    label=model_name,
+                )
+        axes.legend(fontsize=6, frameon=False, loc="best")
+    axes.set_xscale("log")
+    axes.set_yscale("log")
+    axes.set_title("SED", fontsize=8.5)
+    axes.set_xlabel("Wavelength [um]", fontsize=7)
+    axes.set_ylabel("Flux [mJy]", fontsize=7)
+    axes.tick_params(labelsize=6.5)
+    axes.grid(True, which="major", linestyle=":", linewidth=0.5, alpha=0.6)
+
+
 def render_contact_sheet(
     cutouts: Mapping[str, npt.ArrayLike],
     out_path: Path,
     *,
     title: str = "",
-    dpi: int = 80,
+    dpi: int = 100,
+    max_size_px: int = MAX_CONTACT_SHEET_PX,
+    sed_points: Sequence[Mapping[str, Any]] | None = None,
+    sed_models: Mapping[str, tuple[Sequence[float], Sequence[float]]] | None = None,
 ) -> Path:
-    """Render a deterministic PNG contact sheet with ``Figure`` + ``FigureCanvasAgg``."""
-    names = sorted(cutouts)
-    if not names:
-        msg = "At least one cutout is required for a contact sheet."
+    """Render a deterministic ``<= 1024 x 1024`` px 3x2 OO Matplotlib PNG contact sheet.
+
+    Panels (fixed 2x3 layout):
+    ``Optical``, ``Residual/NIR``, ``unWISE W1/W2``, ``W3/W4``, ``Radio``, and ``SED``.
+    Missing panels render explicit ``NO DATA`` placeholders without raising.
+    """
+    if dpi <= 0:
+        msg = f"dpi must be positive, got {dpi!r}"
         raise CutoutError(msg)
-    fig = Figure(figsize=(2.0 * len(names), 2.4), dpi=dpi)
+    if max_size_px <= 0 or max_size_px > MAX_CONTACT_SHEET_PX:
+        msg = f"max_size_px must be in (0, {MAX_CONTACT_SHEET_PX}], got {max_size_px!r}"
+        raise CutoutError(msg)
+
+    width_px = min(DEFAULT_CONTACT_SHEET_WIDTH_PX, max_size_px)
+    height_px = min(DEFAULT_CONTACT_SHEET_HEIGHT_PX, max_size_px)
+    fig = Figure(figsize=(width_px / dpi, height_px / dpi), dpi=dpi)
     FigureCanvasAgg(fig)
-    for index, name in enumerate(names, start=1):
-        image = np.asarray(cutouts[name], dtype=np.float64)
-        finite = image[np.isfinite(image)]
-        low, high = (
-            (float(np.percentile(finite, 1.0)), float(np.percentile(finite, 99.5)))
-            if finite.size
-            else (0.0, 1.0)
-        )
-        if high <= low:
-            high = low + 1.0
-        axes = fig.add_subplot(1, len(names), index)
-        axes.imshow(
-            image,
-            origin="lower",
-            cmap="gray",
-            vmin=low,
-            vmax=high,
-            interpolation="nearest",
-        )
-        axes.set_title(name, fontsize=8)
-        axes.set_xticks([])
-        axes.set_yticks([])
+    axes_grid = fig.subplots(2, 3)
+
+    selected = _select_panel_cutouts(cutouts)
+    panel_axes = [
+        ("Optical", axes_grid[0, 0]),
+        ("Residual/NIR", axes_grid[0, 1]),
+        ("unWISE W1/W2", axes_grid[0, 2]),
+        ("W3/W4", axes_grid[1, 0]),
+        ("Radio", axes_grid[1, 1]),
+    ]
+    for panel_title, axes in panel_axes:
+        match = selected.get(panel_title)
+        if match is None:
+            _draw_no_data(axes, panel_title)
+        else:
+            band, pixels = match
+            _draw_image_panel(axes, panel_title, band, pixels)
+
+    _draw_sed_panel(axes_grid[1, 2], sed_points, sed_models)
+
     if title:
-        fig.suptitle(title, fontsize=9)
+        fig.suptitle(title, fontsize=10, fontweight="bold")
+        fig.subplots_adjust(left=0.04, right=0.98, bottom=0.08, top=0.89, wspace=0.22, hspace=0.28)
+    else:
+        fig.subplots_adjust(left=0.04, right=0.98, bottom=0.08, top=0.94, wspace=0.22, hspace=0.28)
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, format="png", metadata={"Software": None})
+    fig.savefig(out_path, format="png", dpi=dpi, metadata={"Software": None})
     return out_path
+
+
+def _is_residual_band(band: str) -> bool:
+    return "resid" in band.strip().lower()
 
 
 class CutoutApertureFalsifier:
@@ -282,8 +718,9 @@ class CutoutApertureFalsifier:
 
     name: str = "cutout_aperture_metrics"
     description: str = (
-        "Deterministic aperture photometry, centroid offset, ellipticity, and secondary-peak "
-        "count on local memory-mapped .fits.fz cutouts (read-only, offline)."
+        "Deterministic aperture photometry, centroid offset, ellipticity, secondary-peak "
+        "count, and photutils off-source residual detection on local memory-mapped "
+        ".fits.fz cutouts (read-only, offline)."
     )
 
     def __init__(self, *, min_snr: float = 5.0, max_centroid_offset_px: float = 1.5) -> None:
@@ -305,18 +742,27 @@ class CutoutApertureFalsifier:
         flags: list[str] = []
         for path in paths:
             band = band_name(path)
-            result = compute_cutout_metrics(load_cutout(path))
+            image = load_cutout(path)
+            result = compute_cutout_metrics(image)
             metrics.update(result.as_metric_dict(prefix=f"{band}."))
             if result.n_nonfinite:
                 flags.append(f"NONFINITE_PIXELS:{band}")
-            if result.aperture_snr < self.min_snr:
-                flags.append(f"LOW_SNR:{band}")
-            if result.centroid_offset_px > self.max_centroid_offset_px:
-                flags.append(f"CENTROID_OFFSET:{band}")
-            if result.n_secondary_peaks:
-                flags.append(f"SECONDARY_PEAKS:{band}")
+            if _is_residual_band(band):
+                res = detect_off_source_residuals(image)
+                metrics[f"{band}.off_source_residual_count"] = float(res.n_off_source_detections)
+                metrics[f"{band}.off_source_residual_max_snr"] = float(res.max_off_source_snr)
+                if res.has_off_source_residual:
+                    flags.append(f"OFF_SOURCE_RESIDUAL:{band}")
+            else:
+                if result.aperture_snr < self.min_snr:
+                    flags.append(f"LOW_SNR:{band}")
+                if result.centroid_offset_px > self.max_centroid_offset_px:
+                    flags.append(f"CENTROID_OFFSET:{band}")
+                if result.n_secondary_peaks:
+                    flags.append(f"SECONDARY_PEAKS:{band}")
         passed = not any(
-            f.startswith(("NONFINITE_PIXELS", "LOW_SNR", "CENTROID_OFFSET")) for f in flags
+            f.startswith(("NONFINITE_PIXELS", "LOW_SNR", "CENTROID_OFFSET", "OFF_SOURCE_RESIDUAL"))
+            for f in flags
         )
         return FalsifierOutput(
             falsifier_name=self.name,

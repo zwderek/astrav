@@ -9,9 +9,10 @@ import subprocess
 import sys
 from importlib import resources
 from pathlib import Path
-from typing import Annotated, cast
+from typing import Annotated, Literal, cast
 
 import typer
+import yaml
 from rich.console import Console
 
 from astrav.cli.inspect import render_run_inspection
@@ -25,7 +26,7 @@ from astrav.core.schemas import (
 )
 from astrav.core.settings import VALID_PROFILES, AstraSettings, ProfileName
 from astrav.evals.harness import run_deterministic_eval
-from astrav.pipeline.harvest import harvest_batch
+from astrav.pipeline.harvest import DEFAULT_HARVEST_CONCURRENCY, harvest_batch
 from astrav.pipeline.orchestrator import CandidatePipeline
 from astrav.pipeline.runtime import build_runtime, build_survey_client, register_run_if_supported
 from astrav.pipeline.staging import execute_plane_b_batch, stage_plane_b_batch
@@ -35,6 +36,7 @@ from astrav.stores.artifacts import LocalArtifactStore
 from astrav.stores.ledgers import TrialLedger
 from astrav.stores.migrator import verify_sqlite_trial_ledger_triggers
 from astrav.stores.state_sqlite import SqliteStateStore
+from astrav.surveys.moc_router import MocSurveyRouter
 
 app = typer.Typer(
     name="astrav",
@@ -46,13 +48,63 @@ app.add_typer(cache_app, name="cache")
 console = Console()
 
 
-def _load_settings(profile: str | None) -> AstraSettings:
+SandboxBackendName = Literal["local_venv", "docker_airgap", "apptainer_hpc"]
+VALID_SANDBOX_BACKENDS: frozenset[str] = frozenset({"local_venv", "docker_airgap", "apptainer_hpc"})
+
+
+def _load_settings(
+    profile: str | None,
+    *,
+    sandbox_backend: str | None = None,
+) -> AstraSettings:
     if profile is None:
-        return AstraSettings()
-    if profile not in VALID_PROFILES:
-        msg = f"Unknown profile {profile!r}; expected one of {sorted(VALID_PROFILES)}."
+        settings = AstraSettings()
+    else:
+        if profile not in VALID_PROFILES:
+            msg = f"Unknown profile {profile!r}; expected one of {sorted(VALID_PROFILES)}."
+            raise typer.BadParameter(msg)
+        settings = AstraSettings(profile=cast(ProfileName, profile))
+    if sandbox_backend is not None:
+        if sandbox_backend not in VALID_SANDBOX_BACKENDS:
+            msg = (
+                f"Unknown sandbox backend {sandbox_backend!r}; "
+                f"expected one of {sorted(VALID_SANDBOX_BACKENDS)}."
+            )
+            raise typer.BadParameter(msg)
+        settings.compute.sandbox_backend = cast(SandboxBackendName, sandbox_backend)
+    return settings
+
+
+def _load_candidates_from_table(table: Path, run_id: str) -> list[CandidateRecord]:
+    if not table.is_file():
+        msg = f"Candidate table or manifest not found: {table}"
         raise typer.BadParameter(msg)
-    return AstraSettings(profile=cast(ProfileName, profile))
+    suffix = table.suffix.lower()
+    if suffix in (".yaml", ".yml"):
+        raw = yaml.safe_load(table.read_text(encoding="utf-8"))
+        manifest = SelectionManifest.model_validate(raw)
+        raw_table = manifest.cuts.get("table_path")
+        if not raw_table:
+            msg = f"SelectionManifest {table} does not define cuts.table_path."
+            raise typer.BadParameter(msg)
+        resolved_table = Path(str(raw_table))
+        if not resolved_table.is_file():
+            rel_candidate = table.parent / resolved_table
+            if rel_candidate.is_file():
+                resolved_table = rel_candidate
+        expected_sha = str(manifest.locked_sha256 or manifest.cuts.get("table_sha256") or "")
+        if expected_sha:
+            actual_sha = hashlib.sha256(resolved_table.read_bytes()).hexdigest()
+            if actual_sha != expected_sha:
+                msg = (
+                    f"Locked table SHA-256 mismatch for {resolved_table}: "
+                    f"expected {expected_sha}, got {actual_sha}."
+                )
+                raise typer.BadParameter(msg)
+        return list(ColdCaseTableSource(resolved_table).iter_candidates(manifest))
+
+    manifest = SelectionManifest(manifest_id=run_id, cuts={"table_path": str(table)})
+    return list(ColdCaseTableSource(table).iter_candidates(manifest))
 
 
 def _config_sha256(settings: AstraSettings) -> str:
@@ -64,9 +116,22 @@ def _config_sha256(settings: AstraSettings) -> str:
 def harvest(
     table: Annotated[
         Path,
-        typer.Option("--table", help="Path to CSV/JSON/Parquet candidate table."),
+        typer.Option("--table", help="Path to CSV/JSON/Parquet candidate table or YAML manifest."),
     ],
     run_id: Annotated[str, typer.Option("--run-id", help="Run identifier.")] = "run_local",
+    max_concurrency: Annotated[
+        int,
+        typer.Option(
+            "--max-concurrency",
+            min=1,
+            max=64,
+            help="Maximum concurrent candidates harvested in parallel.",
+        ),
+    ] = DEFAULT_HARVEST_CONCURRENCY,
+    moc_dir: Annotated[
+        Path,
+        typer.Option("--moc-dir", help="Directory containing cached survey FITS MOCs."),
+    ] = Path("./data/mocs"),
     profile: Annotated[
         str | None,
         typer.Option("--profile", help="Runtime profile override."),
@@ -76,9 +141,9 @@ def harvest(
     settings = _load_settings(profile)
     runtime = build_runtime(settings, run_id=run_id)
     register_run_if_supported(runtime, config_sha256=_config_sha256(settings))
-    manifest = SelectionManifest(manifest_id=run_id, cuts={"table_path": str(table)})
-    candidates = list(ColdCaseTableSource(table).iter_candidates(manifest))
+    candidates = _load_candidates_from_table(table, run_id)
     plugins = list(load_plugins(SURVEY_ENTRY_POINT_GROUP).values())
+    router = MocSurveyRouter.with_default_surveys(moc_dir=moc_dir)
     try:
         asyncio.run(
             harvest_batch(
@@ -88,6 +153,8 @@ def harvest(
                 survey_client=runtime.survey_client,
                 artifact_store=runtime.artifact_store,
                 state_store=runtime.state_store,
+                router=router,
+                max_concurrency=max_concurrency,
             )
         )
     finally:
@@ -108,15 +175,23 @@ def analyze(
     worker_id: Annotated[
         str, typer.Option("--worker-id", help="Worker identifier.")
     ] = "local-worker-0",
+    sandbox_backend: Annotated[
+        str | None,
+        typer.Option(
+            "--sandbox-backend",
+            help="Plane B sandbox backend override (docker_airgap, local_venv, apptainer_hpc).",
+        ),
+    ] = None,
     profile: Annotated[
         str | None,
         typer.Option("--profile", help="Runtime profile override."),
     ] = None,
 ) -> None:
     """Stage harvested inputs, execute Plane B sandbox batch, and run verified triage."""
-    settings = _load_settings(profile)
+    settings = _load_settings(profile, sandbox_backend=sandbox_backend)
+    cfg_sha = _config_sha256(settings)
     runtime = build_runtime(settings, run_id=run_id)
-    register_run_if_supported(runtime, config_sha256=_config_sha256(settings))
+    register_run_if_supported(runtime, config_sha256=cfg_sha)
 
     if plane_b_only:
         runner = NullDeterministicRunner()
@@ -180,16 +255,23 @@ def analyze(
                 physics_fn=_physics_for,
                 max_referee_loops=settings.agents.max_referee_loops,
             )
-            for cand in claimed:
-                verdict = asyncio.run(pipeline.run(cand))
-                runtime.state_store.update_status(
-                    run_id,
-                    cand.candidate_id,
-                    JobStatus.COMPLETED,
-                    verdict.stage_completed,
-                    artifact_manifest_sha256=verdict.artifact_manifest_sha256,
-                )
-                processed += 1
+
+            async def _run_claimed() -> int:
+                count = 0
+                for cand in claimed:
+                    verdict = await pipeline.run(cand)
+                    runtime.state_store.update_status(
+                        run_id,
+                        cand.candidate_id,
+                        JobStatus.COMPLETED,
+                        verdict.stage_completed,
+                        artifact_manifest_sha256=verdict.artifact_manifest_sha256,
+                    )
+                    count += 1
+                return count
+
+            processed = asyncio.run(_run_claimed())
+            register_run_if_supported(runtime, config_sha256=cfg_sha, status="COMPLETED")
     finally:
         runtime.close()
     console.print(f"[green]Analyzed {processed} candidate(s) for run {run_id}.[/green]")
@@ -199,7 +281,7 @@ def analyze(
 def run(
     table: Annotated[
         Path,
-        typer.Option("--table", help="Path to CSV/JSON/Parquet candidate table."),
+        typer.Option("--table", help="Path to CSV/JSON/Parquet candidate table or YAML manifest."),
     ],
     run_id: Annotated[str, typer.Option("--run-id", help="Run identifier.")] = "run_local",
     plane_b_only: Annotated[
@@ -209,14 +291,46 @@ def run(
             help="Use zero-LLM NullDeterministicRunner (default) or live PydanticAIAgentRunner.",
         ),
     ] = True,
+    max_concurrency: Annotated[
+        int,
+        typer.Option(
+            "--max-concurrency",
+            min=1,
+            max=64,
+            help="Maximum concurrent candidates harvested in parallel.",
+        ),
+    ] = DEFAULT_HARVEST_CONCURRENCY,
+    moc_dir: Annotated[
+        Path,
+        typer.Option("--moc-dir", help="Directory containing cached survey FITS MOCs."),
+    ] = Path("./data/mocs"),
+    sandbox_backend: Annotated[
+        str | None,
+        typer.Option(
+            "--sandbox-backend",
+            help="Plane B sandbox backend override (docker_airgap, local_venv, apptainer_hpc).",
+        ),
+    ] = None,
     profile: Annotated[
         str | None,
         typer.Option("--profile", help="Runtime profile override."),
     ] = None,
 ) -> None:
     """Sequential solo-dev command executing ``harvest`` followed by ``analyze``."""
-    harvest(table=table, run_id=run_id, profile=profile)
-    analyze(run_id=run_id, plane_b_only=plane_b_only, worker_id="local-run", profile=profile)
+    harvest(
+        table=table,
+        run_id=run_id,
+        max_concurrency=max_concurrency,
+        moc_dir=moc_dir,
+        profile=profile,
+    )
+    analyze(
+        run_id=run_id,
+        plane_b_only=plane_b_only,
+        worker_id="local-run",
+        sandbox_backend=sandbox_backend,
+        profile=profile,
+    )
 
 
 @app.command("eval")
@@ -347,3 +461,7 @@ def cache_stats(
     files = [p for p in cache_dir.rglob("*") if p.is_file()] if cache_dir.exists() else []
     total_bytes = sum(p.stat().st_size for p in files)
     console.print(f"Cache {cache_dir}: {len(files)} file(s), {total_bytes} bytes")
+
+
+if __name__ == "__main__":
+    app()

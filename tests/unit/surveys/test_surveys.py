@@ -128,7 +128,13 @@ async def test_gaia_dr4_obmt_nanosecond_guard_and_dr3_neighbourhood(tmp_path: Pa
         dec_deg=54.3,
         gaia_source_id=123456789012345678,
     )
-    plugin = GaiaDr4SurveyPlugin(datamodel=DATAMODEL_GAIA, maxrec=100)
+    plugin = GaiaDr4SurveyPlugin(
+        datamodel=DATAMODEL_GAIA,
+        maxrec=100,
+        auto_authenticate=False,
+        fetch_neighbors=False,
+        fetch_nss=False,
+    )
     adql = plugin.build_adql(cand)
     assert DR3_NEIGHBOURHOOD_TABLE in adql
     assert "123456789012345678" in adql
@@ -215,6 +221,56 @@ async def test_tap_error_and_unknown_format_never_empty_verified(tmp_path: Path)
     assert r_err.status == FetchStatus.TIMEOUT_UNVERIFIED
     assert r_xml.status == FetchStatus.TIMEOUT_UNVERIFIED
     assert r_txt.status == FetchStatus.TIMEOUT_UNVERIFIED
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_http_400_tap_votable_fallback_and_non_retryable_status_no_crash(
+    tmp_path: Path,
+) -> None:
+    """HTTP 400 on JSON TAP falls back to VOTable; HTTP 500/404 never raises uncaught."""
+    endpoint = "https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/argus/sync"
+    votable_ok = (
+        '<VOTABLE><RESOURCE type="results">'
+        '<INFO name="QUERY_STATUS" value="OK"/>'
+        '<TABLE><FIELD name="obs_publisher_did"/>'
+        "<DATA><TABLEDATA><TR><TD>ivo://cadc/vlass1</TD></TR></TABLEDATA></DATA>"
+        "</TABLE></RESOURCE></VOTABLE>"
+    )
+    with respx.mock(assert_all_called=True) as router:
+        router.post(endpoint).mock(
+            side_effect=[
+                httpx.Response(400, text="Unsupported FORMAT=json"),
+                httpx.Response(200, text=votable_ok, headers={"content-type": "text/xml"}),
+                httpx.Response(500, text="Internal Server Error"),
+            ]
+        )
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache",
+                max_retries=0,
+            )
+            ok = await client.query_tap(
+                "vlass",
+                "ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca",
+                endpoint,
+                "SELECT 1",
+                candidate_id="c1",
+                maxrec=5,
+            )
+            err500 = await client.query_tap(
+                "vlass",
+                "ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca",
+                endpoint,
+                "SELECT 2",
+                candidate_id="c2",
+                maxrec=5,
+            )
+
+    assert ok.status == FetchStatus.OK
+    assert ok.records == [{"obs_publisher_did": "ivo://cadc/vlass1"}]
+    assert err500.status == FetchStatus.TIMEOUT_UNVERIFIED
 
 
 @pytest.mark.unit

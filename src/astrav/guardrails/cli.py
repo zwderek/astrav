@@ -37,7 +37,13 @@ from astrav.core.schemas import (
     SandboxBatchRequest,
     SandboxBatchResult,
 )
-from astrav.guardrails import CONTACT_SHEETS_DIR, METRICS_FILE, PACKETS_DIR, RESULT_FILE
+from astrav.guardrails import (
+    CONTACT_SHEETS_DIR,
+    METRICS_FILE,
+    PACKETS_DIR,
+    PHOTOMETRY_FILE,
+    RESULT_FILE,
+)
 from astrav.guardrails.ast_guard import check_source
 from astrav.guardrails.canonical import (
     canonical_json,
@@ -180,6 +186,20 @@ def _metrics_payload(
     }
 
 
+def _load_sed_points_for_sheet(cand_dir: Path) -> list[dict[str, object]] | None:
+    path = cand_dir / PHOTOMETRY_FILE
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    points = raw.get("photometry") if isinstance(raw, dict) else raw
+    if not isinstance(points, list):
+        return None
+    return [pt for pt in points if isinstance(pt, dict)]
+
+
 def run_batch(
     manifest_path: Path,
     output_dir: Path,
@@ -221,11 +241,13 @@ def run_batch(
             packet.model_dump(mode="json"),
         )
         cutout_paths = find_cutouts(cand_dir)
-        if contact_sheets and cutout_paths:
+        sed_points = _load_sed_points_for_sheet(cand_dir)
+        if contact_sheets and (cutout_paths or sed_points):
             render_contact_sheet(
                 {band_name(p): load_cutout(p) for p in cutout_paths},
                 output_dir / CONTACT_SHEETS_DIR / f"{candidate.candidate_id}.png",
                 title=candidate.candidate_id,
+                sed_points=sed_points,
             )
 
     names = [plugin.name for plugin in plugins]

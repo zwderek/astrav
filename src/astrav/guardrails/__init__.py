@@ -36,6 +36,7 @@ PLANE_B_FORBIDDEN_ROOTS: frozenset[str] = frozenset(
 
 # Single-source Plane B batch input and output layout contract.
 BATCH_MANIFEST_FILE = "batch.json"
+ASTROMETRY_FILE = "astrometry.json"
 PHOTOMETRY_FILE = "photometry.json"
 BLEND_FILE = "blend.json"
 CUTOUT_SUFFIX = ".fits.fz"
@@ -55,6 +56,7 @@ def cutout_filename(band: str) -> str:
 
 
 __all__ = [
+    "ASTROMETRY_FILE",
     "BATCH_MANIFEST_FILE",
     "BLEND_FILE",
     "CONTACT_SHEETS_DIR",

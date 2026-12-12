@@ -1,0 +1,613 @@
+"""Offline unit tests for MOC-routed concurrent harvesting, multi-survey staging, CLI, and UI."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import polars as pl
+import pytest
+from astropy.io import fits
+from PIL import Image
+from typer.testing import CliRunner
+
+from astrav.cli import main as cli_main
+from astrav.core.plugins import SURVEY_ENTRY_POINT_GROUP, SurveyClientProtocol, load_plugins
+from astrav.core.schemas import CandidateRecord, FetchStatus, JobStatus, SurveyPayload
+from astrav.core.settings import AstraSettings, ComputeSettings, StorageSettings
+from astrav.guardrails import ASTROMETRY_FILE, BLEND_FILE, CONTACT_SHEETS_DIR, PHOTOMETRY_FILE
+from astrav.guardrails.cutouts import MAX_CONTACT_SHEET_PX, MAX_CUTOUT_SIDE_PX, load_cutout
+from astrav.pipeline.harvest import harvest_batch, harvest_candidate, select_covering_plugins
+from astrav.pipeline.runtime import build_runtime
+from astrav.pipeline.staging import execute_plane_b_batch, stage_plane_b_batch
+from astrav.sandbox.runners import LocalVenvSandboxRunner
+from astrav.stores.artifacts import LocalArtifactStore
+from astrav.stores.state_sqlite import SqliteStateStore
+from astrav.surveys.client import SurveyClient
+from astrav.surveys.moc_router import MocSurveyRouter
+from astrav.ui.review_app import (
+    find_contact_sheet_path,
+    load_candidate_evidence_packet,
+    load_review_summary,
+)
+
+pytestmark = pytest.mark.unit
+
+
+class _StubSurveyPlugin:
+    """Offline deterministic SurveyPlugin test double recording invocations."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        host: str = "stub.local",
+        records: list[dict[str, Any]] | None = None,
+        delay_s: float = 0.0,
+        router: MocSurveyRouter | None = None,
+    ) -> None:
+        self.name = name
+        self.host = host
+        self._records = list(records or [{"ok": True}])
+        self._delay_s = delay_s
+        self.router = router
+        self.calls: list[str] = []
+
+    async def fetch(
+        self,
+        candidate: CandidateRecord,
+        client: SurveyClientProtocol,
+    ) -> SurveyPayload:
+        _ = client
+        if self._delay_s > 0.0:
+            await asyncio.sleep(self._delay_s)
+        self.calls.append(candidate.candidate_id)
+        return SurveyPayload(
+            survey_name=self.name,
+            candidate_id=candidate.candidate_id,
+            status=FetchStatus.OK,
+            row_count=len(self._records),
+            records=self._records,
+        )
+
+
+class _BatchStubSurveyPlugin(_StubSurveyPlugin):
+    """Offline SurveyPlugin test double exposing ``fetch_batch``."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.batch_calls: list[list[str]] = []
+
+    async def fetch_batch(
+        self,
+        candidates: list[CandidateRecord],
+        client: SurveyClient,
+    ) -> dict[str, SurveyPayload]:
+        _ = client
+        ids = [c.candidate_id for c in candidates]
+        self.batch_calls.append(ids)
+        return {
+            c.candidate_id: SurveyPayload(
+                survey_name=self.name,
+                candidate_id=c.candidate_id,
+                status=FetchStatus.OK,
+                row_count=1,
+                records=[{"phot_g_mean_mag": 14.5, "bp_rp": 0.85, "ruwe": 1.02}],
+            )
+            for c in candidates
+        }
+
+
+def _make_store(
+    tmp_path: Path, run_id: str = "test_run"
+) -> tuple[LocalArtifactStore, SqliteStateStore]:
+    art = LocalArtifactStore(tmp_path / "runs")
+    state = SqliteStateStore(tmp_path / "runs" / "astrav.db", run_id=run_id, artifact_store=art)
+    state.initialize()
+    return art, state
+
+
+def _gaussian_2d(
+    side: int, amplitude: float = 800.0, *, x0: float | None = None, y0: float | None = None
+) -> np.ndarray:
+    cx = (side - 1) / 2.0 if x0 is None else x0
+    cy = (side - 1) / 2.0 if y0 is None else y0
+    yy, xx = np.indices((side, side), dtype=np.float64)
+    ix = np.arange(side)[None, :]
+    iy = np.arange(side)[:, None]
+    noise = (((7 * ix + 13 * iy) % 11) - 5).astype(np.float64)
+    psf = amplitude * np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * 1.8**2))
+    return 100.0 + psf + noise
+
+
+def test_five_survey_entry_points_registered() -> None:
+    """``pyproject.toml`` entry points must expose all five Milestone M2 survey plugins."""
+    plugins = load_plugins(SURVEY_ENTRY_POINT_GROUP)
+    assert set(plugins) == {"gaia_dr4", "neowise", "legacy_dr10", "radio_cutout", "vetting"}
+
+
+@pytest.mark.asyncio
+async def test_moc_routed_harvest_queries_only_covering_surveys(tmp_path: Path) -> None:
+    """``harvest_candidate`` and ``harvest_batch`` must query only MOC-covering plugins."""
+    router = MocSurveyRouter()
+    router.register_cone("north_only", ra_deg=180.0, dec_deg=45.0, radius_deg=5.0, max_depth=8)
+    router.register_cone("south_only", ra_deg=180.0, dec_deg=-45.0, radius_deg=5.0, max_depth=8)
+    router.register_mask("vlass", lambda _ra, dec, _l, _b: dec > -40.0)
+
+    all_sky = _StubSurveyPlugin("gaia_dr4")
+    north = _StubSurveyPlugin("north_only", router=MocSurveyRouter())
+    south = _StubSurveyPlugin("south_only")
+    radio = _StubSurveyPlugin("radio_cutout")
+    plugins: list[Any] = [all_sky, north, south, radio]
+
+    cand_north = CandidateRecord(candidate_id="c_north", ra_deg=180.0, dec_deg=45.0)
+    cand_south = CandidateRecord(candidate_id="c_south", ra_deg=180.0, dec_deg=-45.0)
+
+    assert [p.name for p in select_covering_plugins(cand_north, plugins, router)] == [
+        "gaia_dr4",
+        "north_only",
+        "radio_cutout",
+    ]
+    assert [p.name for p in select_covering_plugins(cand_south, plugins, router)] == [
+        "gaia_dr4",
+        "south_only",
+    ]
+
+    art, state = _make_store(tmp_path, run_id="moc_run")
+    client = SurveyClient(cache_dir=tmp_path / "cache")
+    try:
+        single = await harvest_candidate(
+            run_id="moc_run",
+            candidate=cand_north,
+            plugins=plugins,
+            survey_client=client,
+            artifact_store=art,
+            state_store=state,
+            router=router,
+        )
+        assert [p.survey_name for p in single] == ["gaia_dr4", "north_only", "radio_cutout"]
+        assert south.calls == []
+        # Caller plugin router reference must not be mutated in place.
+        assert north.router is not router
+
+        south_only_res = await harvest_candidate(
+            run_id="moc_run",
+            candidate=cand_south,
+            plugins=plugins,
+            survey_client=client,
+            artifact_store=art,
+            state_store=state,
+            router=router,
+        )
+        assert [p.survey_name for p in south_only_res] == ["gaia_dr4", "south_only"]
+        assert north.calls == ["c_north"]
+        assert south.calls == ["c_south"]
+        assert radio.calls == ["c_north"]
+        assert not (art.root / "moc_run" / "c_north" / "raw" / "south_only.json").exists()
+        assert not (art.root / "moc_run" / "c_south" / "raw" / "radio_cutout.json").exists()
+    finally:
+        state.close()
+
+
+@pytest.mark.asyncio
+async def test_harvest_batch_concurrency_and_batch_plugin_prefetch(tmp_path: Path) -> None:
+    """``harvest_batch`` uses ``fetch_batch`` when available and preserves candidate order."""
+    art, state = _make_store(tmp_path, run_id="batch_run")
+    client = SurveyClient(cache_dir=tmp_path / "cache")
+    router = MocSurveyRouter()
+
+    batch_gaia = _BatchStubSurveyPlugin("gaia_dr4")
+    fast_neowise = _StubSurveyPlugin(
+        "neowise",
+        records=[{"w1mpro": 12.1, "w2mpro": 12.0}],
+        delay_s=0.005,
+    )
+    candidates = [
+        CandidateRecord(candidate_id=f"star_{idx:02d}", ra_deg=10.0 + idx, dec_deg=5.0)
+        for idx in range(6)
+    ]
+
+    try:
+        with pytest.raises(ValueError, match="max_concurrency"):
+            await harvest_batch(
+                run_id="batch_run",
+                candidates=candidates,
+                plugins=[batch_gaia],
+                survey_client=client,
+                artifact_store=art,
+                state_store=state,
+                router=router,
+                max_concurrency=0,
+            )
+
+        assert (
+            await harvest_batch(
+                run_id="batch_run",
+                candidates=[],
+                plugins=[batch_gaia],
+                survey_client=client,
+                artifact_store=art,
+                state_store=state,
+                router=router,
+            )
+            == {}
+        )
+
+        out = await harvest_batch(
+            run_id="batch_run",
+            candidates=candidates,
+            plugins=[batch_gaia, fast_neowise],
+            survey_client=client,
+            artifact_store=art,
+            state_store=state,
+            router=router,
+            max_concurrency=4,
+        )
+        assert list(out.keys()) == [c.candidate_id for c in candidates]
+        assert len(batch_gaia.batch_calls) == 1
+        assert batch_gaia.calls == []
+        assert sorted(fast_neowise.calls) == [c.candidate_id for c in candidates]
+        ready = state.list_candidates("batch_run", status=JobStatus.READY_PLANE_B)
+        assert len(ready) == 6
+    finally:
+        state.close()
+
+
+def test_multi_survey_staging_and_plane_b_contact_sheet_e2e(tmp_path: Path) -> None:
+    """``stage_plane_b_batch`` maps all 5 Stage 1A payloads into Plane B JSONs and 3x2 sheet."""
+    run_id = "m2_stage_test"
+    art = LocalArtifactStore(tmp_path / "runs")
+    raw_blobs = tmp_path / "cache_blobs"
+    raw_blobs.mkdir(parents=True)
+
+    # 1. Build realistic multi-dimensional and oversized raw FITS blobs.
+    opt_cube = np.stack([_gaussian_2d(64, 900.0) for _ in range(3)], axis=0).astype(np.float32)
+    opt_fits = raw_blobs / "ls_dr10_cube.fits"
+    fits.PrimaryHDU(opt_cube).writeto(opt_fits)
+
+    euclid_fits = raw_blobs / "euclid.fits"
+    fits.PrimaryHDU(_gaussian_2d(64, 1100.0).astype(np.float32)).writeto(euclid_fits)
+
+    # Residual cutout with an off-source residual point source at (48, 18).
+    resid_img = (_gaussian_2d(64, 0.0) - 100.0) + (
+        _gaussian_2d(64, 180.0, x0=48.0, y0=18.0) - 100.0
+    )
+    resid_fits = raw_blobs / "ls_dr10_resid.fits"
+    fits.PrimaryHDU(resid_img.astype(np.float32)).writeto(resid_fits)
+
+    # Blank 100%-NaN HiPS tile outside NIR footprint -> must be skipped so NO DATA renders cleanly.
+    blank_nir_fits = raw_blobs / "blank_nir.fits"
+    fits.PrimaryHDU(np.full((32, 32), np.nan, dtype=np.float32)).writeto(blank_nir_fits)
+
+    # 4-D oversized (1, 1, 300, 300) VLASS radio FITS -> must squeeze to 2-D and crop <= 256x256.
+    vlass_4d = _gaussian_2d(300, 1200.0)[None, None, :, :].astype(np.float32)
+    vlass_fits = raw_blobs / "vlass_4d.fits"
+    fits.PrimaryHDU(vlass_4d).writeto(vlass_fits)
+
+    cand = CandidateRecord(
+        candidate_id="CH24_TEST",
+        ra_deg=53.7098,
+        dec_deg=-24.5265,
+        source_catalog="contardo_hogg_2024",
+        gaia_source_id=5085509597958589184,
+        epoch_jyear=2016.0,
+        pmra_mas_yr=-4.55,
+        pmdec_mas_yr=-1.67,
+        metadata={
+            "j_m": "14.628",
+            "j_msigcom": "0.034",
+            "h_m": "14.294",
+            "h_msigcom": "0.052",
+            "ks_m": "14.236",
+            "ks_msigcom": "0.088",
+        },
+    )
+
+    art.write_json(
+        run_id,
+        "CH24_TEST/raw/gaia_dr4.json",
+        {
+            "records": [
+                {
+                    "dr3_source_id": 5085509597958589184,
+                    "dr4_source_id": 5085509597958589184,
+                    "ra": 53.709826,
+                    "dec": -24.526501,
+                    "ref_epoch": 2017.5,
+                    "pmra": -4.55,
+                    "pmdec": -1.67,
+                    "parallax": 0.739,
+                    "parallax_error": 0.038,
+                    "phot_g_mean_mag": 15.756,
+                    "phot_bp_mean_flux": 8500.0,
+                    "phot_rp_mean_flux": 11200.0,
+                    "bp_rp": 0.829,
+                    "ruwe": 1.01,
+                    "ipd_frac_multi_peak": 0.0,
+                    "has_nss_two_body_orbit": False,
+                    "neighbor_count_3arcsec": 0,
+                    "neighbor_flux_ratio_3arcsec": 0.0,
+                    "neighbor_flux_ratio_10arcsec": 0.01,
+                }
+            ]
+        },
+    )
+    art.write_json(
+        run_id,
+        "CH24_TEST/raw/neowise.json",
+        {
+            "records": [
+                {
+                    "allwise": {
+                        "ra": 53.709830,
+                        "dec": -24.526498,
+                        "w1mpro": 14.002,
+                        "w1sigmpro": 0.025,
+                        "w2mpro": 13.986,
+                        "w2sigmpro": 0.037,
+                        "w3mpro": 10.250,
+                        "w3sigmpro": 0.085,
+                        "w4mpro": 8.537,
+                        "w4sigmpro": None,
+                        "cc_flags": "00D0",
+                        "ext_flg": 0,
+                        "ph_qual": "AABU",
+                        "moon_lev": "0011",
+                    },
+                    "w1mpro": 14.002,
+                    "w2mpro": 13.986,
+                    "w3mpro": 10.250,
+                    "w4mpro": 8.537,
+                    "cc_flags": "00D0",
+                    "ext_flg": 0,
+                    "ph_qual": "AABU",
+                    "moon_lev": "0011",
+                    "w4_cirrus_2arcmin_variance": 1.25,
+                    "w1_reduced_chi2": 1.12,
+                    "w2_reduced_chi2": 1.08,
+                    "stetson_j_w1_w2": 0.14,
+                    "comotion_gate_passed": False,
+                }
+            ]
+        },
+    )
+    art.write_json(
+        run_id,
+        "CH24_TEST/raw/legacy_dr10.json",
+        {
+            "records": [
+                {
+                    "best_tier": "euclid_dr1",
+                    "deblending_resolution_arcsec": 0.16,
+                    "optical_tier": "legacy_dr10",
+                    "nir_tier": "vhs",
+                    "has_residual": True,
+                }
+            ],
+            "artifacts": {
+                "euclid_fits": str(euclid_fits),
+                "optical_fits": str(opt_fits),
+                "CH24_TEST_legacy_dr10.fits": str(opt_fits),
+                "residual_fits": str(resid_fits),
+                "nir_fits": str(blank_nir_fits),
+            },
+        },
+    )
+    art.write_json(
+        run_id,
+        "CH24_TEST/raw/radio_cutout.json",
+        {
+            "records": [
+                {
+                    "primary_survey": "vlass",
+                    "peak_flux_jy": 0.0024,
+                    "rms_jy": 0.00035,
+                    "peak_snr": 6.8571,
+                    "radio_detected_5sigma": True,
+                }
+            ],
+            "artifacts": {
+                "radio_fits": str(vlass_fits),
+                "CH24_TEST_vlass.fits": str(vlass_fits),
+            },
+        },
+    )
+    art.write_json(
+        run_id,
+        "CH24_TEST/raw/vetting.json",
+        {
+            "records": [
+                {
+                    "xray_detected": False,
+                    "simbad_main_id": "UCAC4 328-004123",
+                    "simbad_otypes": ["*"],
+                    "simbad": {"matches": [{"main_id": "UCAC4 328-004123", "rvz_radvel": 18.4}]},
+                    "is_vsx_variable": False,
+                    "skybot_solar_system_hit": False,
+                    "ads_bibcodes": ["2024AJ....168..109C"],
+                }
+            ]
+        },
+    )
+
+    in_dir = tmp_path / "runs" / run_id / "sandbox_in"
+    out_dir = tmp_path / "runs" / run_id / "sandbox_out"
+    request = stage_plane_b_batch(
+        run_id=run_id,
+        candidates=[cand],
+        artifact_store=art,
+        input_dir=in_dir,
+        output_dir=out_dir,
+    )
+
+    cand_in = in_dir / "CH24_TEST"
+    staged_fz = sorted(p.name for p in cand_in.glob("*.fits.fz"))
+    # Duplicate optical/radio keys deduplicated; 100%-NaN blank NIR skipped.
+    assert staged_fz == [
+        "euclid_vis.fits.fz",
+        "ls_dr10.fits.fz",
+        "ls_dr10_resid.fits.fz",
+        "vlass.fits.fz",
+    ]
+    vlass_arr = load_cutout(cand_in / "vlass.fits.fz")
+    assert vlass_arr.shape == (MAX_CUTOUT_SIDE_PX, MAX_CUTOUT_SIDE_PX)
+
+    phot_data = json.loads((cand_in / PHOTOMETRY_FILE).read_text(encoding="utf-8"))
+    assert phot_data["compare_mimic_models"] is True
+    bands = [pt["band"] for pt in phot_data["photometry"]]
+    # W4 has ph_qual == 'U' with no w4sigmpro -> upper limit excluded; 9 real detections staged.
+    assert bands == [
+        "GAIA_BP",
+        "GAIA_G",
+        "GAIA_RP",
+        "2MASS_J",
+        "2MASS_H",
+        "2MASS_KS",
+        "WISE_W1",
+        "WISE_W2",
+        "WISE_W3",
+    ]
+
+    astro_data = json.loads((cand_in / ASTROMETRY_FILE).read_text(encoding="utf-8"))
+    assert astro_data["epoch_jyear"] == pytest.approx(2017.5)
+    assert astro_data["radial_velocity_km_s"] == pytest.approx(18.4)
+    assert astro_data["parallax_mas"] == pytest.approx(0.739)
+
+    blend_data = json.loads((cand_in / BLEND_FILE).read_text(encoding="utf-8"))
+    assert blend_data["deblending_resolution_arcsec"] == pytest.approx(0.16)
+    assert blend_data["wise_cc_flags"] == "00D0"
+    assert blend_data["radio_peak_snr"] == pytest.approx(6.8571)
+    assert blend_data["radio_flux_mjy"] == pytest.approx(2.4)
+    assert blend_data["radio_agn_detected"] is True
+
+    packets, metrics_sha = execute_plane_b_batch(request, LocalVenvSandboxRunner())
+    assert len(metrics_sha) == 64
+    pkt = packets["CH24_TEST"]
+    assert "hotdog_blend_prior:AUTO_MIMIC_WISE_ARTIFACT" in pkt.flags
+    assert "hotdog_blend_prior:AUTO_MIMIC_RADIO_AGN" in pkt.flags
+    assert "hotdog_blend_prior:AUTO_MIMIC_OPTICAL_BLEND" in pkt.flags
+    assert "hotdog_blend_prior.p_blend_psf" in pkt.metrics
+    assert "sed_grid_bic.bic_star_disk" in pkt.metrics
+    assert pkt.candidate.metadata["vetting_summary"]["ads_bibcodes"] == ["2024AJ....168..109C"]
+
+    sheet_path = out_dir / CONTACT_SHEETS_DIR / "CH24_TEST.png"
+    assert sheet_path.is_file()
+    with Image.open(sheet_path) as img:
+        width, height = img.size
+    assert width <= MAX_CONTACT_SHEET_PX
+    assert height <= MAX_CONTACT_SHEET_PX
+
+
+def test_cli_parquet_and_yaml_manifest_run_and_review_ui(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``astrav run --plane-b-only`` handles Parquet/YAML inputs and populates Tier-4 UI data."""
+    parquet_path = tmp_path / "controls.parquet"
+    pl.DataFrame(
+        {
+            "candidate_id": ["CTRL_T01"],
+            "ra_deg": [150.0],
+            "dec_deg": [2.0],
+            "source_catalog": ["gaia_dr4_control_200"],
+            "gaia_source_id": [123456789],
+            "epoch_jyear": [2017.5],
+            "pmra_mas_yr": [2.5],
+            "pmdec_mas_yr": [-3.1],
+            "phot_g_mean_mag": [14.2],
+            "bp_rp": [0.82],
+            "ruwe": [1.01],
+        }
+    ).write_parquet(parquet_path)
+
+    bad_yaml = tmp_path / "bad_manifest.yaml"
+    bad_yaml.write_text(
+        "manifest_id: bad\n"
+        f"locked_sha256: {'a' * 64}\n"
+        "cuts:\n"
+        f"  table_path: {parquet_path.as_posix()}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(cli_main.typer.BadParameter, match="SHA-256 mismatch"):
+        cli_main._load_candidates_from_table(bad_yaml, "bad_run")
+
+    runs_dir = tmp_path / "runs"
+    test_settings = AstraSettings(
+        storage=StorageSettings(
+            artifact_uri=f"file://{runs_dir.resolve().as_posix()}",
+            state_backend="sqlite",
+            sqlite_path=str((runs_dir / "astrav.db").resolve()),
+            cache_dir=str((tmp_path / "cache").resolve()),
+        ),
+        compute=ComputeSettings(sandbox_backend="local_venv"),
+    )
+
+    monkeypatch.setattr(
+        cli_main,
+        "_load_settings",
+        lambda _profile, *, sandbox_backend=None: test_settings,
+    )
+    stub_plugins = {
+        "gaia_dr4": _StubSurveyPlugin(
+            "gaia_dr4",
+            records=[
+                {
+                    "phot_g_mean_mag": 14.2,
+                    "phot_bp_mean_flux": 32000.0,
+                    "phot_rp_mean_flux": 41000.0,
+                    "bp_rp": 0.82,
+                    "ruwe": 1.01,
+                    "parallax": 1.2,
+                    "parallax_error": 0.03,
+                }
+            ],
+        ),
+        "neowise": _StubSurveyPlugin(
+            "neowise",
+            records=[
+                {
+                    "w1mpro": 12.6,
+                    "w2mpro": 12.6,
+                    "w3mpro": 12.1,
+                    "w4mpro": 8.9,
+                    "ph_qual": "AAUU",
+                    "cc_flags": "0000",
+                    "ext_flg": 0,
+                }
+            ],
+        ),
+    }
+    monkeypatch.setattr(cli_main, "load_plugins", lambda _group: stub_plugins)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_main.app,
+        [
+            "run",
+            "--table",
+            str(parquet_path),
+            "--run-id",
+            "ctrl_cli_run",
+            "--plane-b-only",
+            "--sandbox-backend",
+            "local_venv",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+
+    summary = load_review_summary(runs_dir)
+    assert len(summary["jobs"]) == 1
+    assert summary["jobs"][0]["status"] == "COMPLETED"
+    assert len(summary["contact_sheets"]) == 1
+    assert len(summary["falsification_rows"]) == 1
+    row = summary["falsification_rows"][0]
+    assert row["candidate_id"] == "CTRL_T01"
+    assert row["delta_bic"] is not None
+    assert find_contact_sheet_path(runs_dir, "ctrl_cli_run", "CTRL_T01") is not None
+    assert load_candidate_evidence_packet(runs_dir, "ctrl_cli_run", "CTRL_T01") is not None
+
+    rt = build_runtime(test_settings, run_id="ctrl_cli_run")
+    rt.close()

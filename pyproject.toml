@@ -117,6 +117,7 @@ gaia_dr4 = "astrav.surveys.builtin.gaia_dr4:GaiaDr4SurveyPlugin"
 neowise = "astrav.surveys.builtin.neowise:NeowiseSurveyPlugin"
 legacy_dr10 = "astrav.surveys.builtin.legacy:LegacyDr10SurveyPlugin"
 radio_cutout = "astrav.surveys.builtin.radio:RadioCutoutSurveyPlugin"
+vetting = "astrav.surveys.builtin.vetting:VettingSurveyPlugin"
 
 [project.entry-points."astrav.falsifiers"]
 sed_grid_bic = "astrav.guardrails.sed:GridBicSedFalsifier"
