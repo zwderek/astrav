@@ -7,7 +7,7 @@ Academic SLURM clusters run unprivileged **Apptainer** containers on air-gapped 
 From an OCI registry on an HPC login node:
 
 ```bash
-apptainer build astrav-sandbox.sif docker://ghcr.io/astrav-org/astrav-sandbox:dev
+apptainer build astrav-sandbox.sif docker://ghcr.io/zwderek/astrav-sandbox:dev
 ```
 
 Or from a local OCI archive exported on a workstation:

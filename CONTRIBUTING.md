@@ -10,7 +10,7 @@ Thank you for contributing to **ASTRA-V** (*Archival Scientific Triage, Reproduc
 
 ### Quick Bootstrap
 ```bash
-git clone https://github.com/astrav-org/astrav.git ~/astrav
+git clone https://github.com/zwderek/astrav.git ~/astrav
 cd ~/astrav
 
 # Install full local development & test dependencies from uv.lock

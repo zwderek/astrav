@@ -7,7 +7,7 @@ This tutorial verifies a local ASTRA-V checkout on Linux, macOS, or Windows 11 w
 Clone the repository onto a native Linux filesystem (for example `~/astrav` inside WSL2 Ubuntu `ext4`, never `/mnt/c/`):
 
 ```bash
-git clone https://github.com/astrav-org/astrav.git ~/astrav
+git clone https://github.com/zwderek/astrav.git ~/astrav
 cd ~/astrav
 uv sync --frozen --extra local --extra agents --extra ui --extra mcp --group dev
 ```

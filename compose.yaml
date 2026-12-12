@@ -16,12 +16,12 @@ x-app-build: &app-build
     INSTALL_CLOUD: ${INSTALL_CLOUD:-false}
   tags:
     - astrav-app:local
-    - ghcr.io/astrav-org/astrav-app:dev
+    - ghcr.io/zwderek/astrav-app:dev
 
 services:
   app:
     build: *app-build
-    image: ghcr.io/astrav-org/astrav-app:dev
+    image: ghcr.io/zwderek/astrav-app:dev
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     env_file:
       - path: .env
@@ -55,7 +55,7 @@ services:
         GID: ${HOST_GID:-1000}
       tags:
         - astrav-sandbox:local
-        - ghcr.io/astrav-org/astrav-sandbox:dev
+        - ghcr.io/zwderek/astrav-sandbox:dev
     image: astrav-sandbox:local
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     network_mode: none
@@ -88,7 +88,7 @@ services:
 
   ui:
     build: *app-build
-    image: ghcr.io/astrav-org/astrav-app:dev
+    image: ghcr.io/zwderek/astrav-app:dev
     profiles: ["ui"]
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     command: ["ui", "--host", "0.0.0.0", "--port", "2718"]
