@@ -122,11 +122,7 @@ class SlurmShardStateStore:
     ) -> ModelT:
         _ = stage
         rel = f"{candidate_id}/{artifact_rel_path.lstrip('/')}"
-        uri = (
-            self.artifact_store.resolve_uri(self.run_id, rel)
-            if isinstance(self.artifact_store, LocalArtifactStore)
-            else f"{self.run_id}/{rel}"
-        )
+        uri = self.artifact_store.resolve_uri(self.run_id, rel)
         if self.artifact_store.exists(uri):
             raw = self.artifact_store.read_json(uri)
             return model_cls.model_validate(upcast_payload(model_cls.__name__, raw, target_major=1))

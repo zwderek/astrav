@@ -4,7 +4,7 @@ Baseline two-model grid test (backward-compatible with ``smoke_3star``):
 - Model 1 (photosphere): one Planck component ``a * B_nu(T_star)`` (k = 2).
 - Model 2 (photosphere + warm excess): ``a * B_nu(T_star) + b * B_nu(T_dust)`` (k = 4).
 
-Extended M2 multi-model comparison (``compare_sed_models``, or enabled via optional
+Extended multi-model comparison (``compare_sed_models``, or enabled via optional
 ``compare_mimic_models: true`` in ``photometry.json``) refines four physical models
 with deterministic grid-seeded ``scipy.optimize.least_squares`` + ``scipy.optimize.nnls``:
 - ``Photosphere`` (k = 2): single stellar blackbody.

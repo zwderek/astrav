@@ -10,6 +10,7 @@ import respx
 
 from astrav.core.schemas import CandidateRecord, FetchStatus
 from astrav.surveys.builtin.neowise import (
+    ALLWISE_SELCOLS,
     IRSA_GATOR_ENDPOINT,
     NEOWISE_TAP_ENDPOINT,
     NeowiseSurveyPlugin,
@@ -106,6 +107,12 @@ async def test_neowise_gator_concurrent_and_skips_catwise_when_slow(tmp_path: Pa
             "var_flg",
             "ph_qual",
             "moon_lev",
+            "j_m_2mass",
+            "j_msig_2mass",
+            "h_m_2mass",
+            "h_msig_2mass",
+            "k_m_2mass",
+            "k_msig_2mass",
         ],
         [
             [
@@ -126,6 +133,12 @@ async def test_neowise_gator_concurrent_and_skips_catwise_when_slow(tmp_path: Pa
                 "11nn",
                 "AAUU",
                 "0000",
+                14.50,
+                0.03,
+                14.15,
+                0.04,
+                14.10,
+                0.06,
             ]
         ],
     )
@@ -170,6 +183,19 @@ async def test_neowise_gator_concurrent_and_skips_catwise_when_slow(tmp_path: Pa
     rec = payload.records[0]
     assert rec["cc_flags"] == "0000"
     assert rec["moon_lev"] == "0000"
+    assert rec["j_m_2mass"] == pytest.approx(14.50)
+    assert rec["h_m_2mass"] == pytest.approx(14.15)
+    assert rec["k_m_2mass"] == pytest.approx(14.10)
+    for col in (
+        "j_m_2mass",
+        "j_msig_2mass",
+        "h_m_2mass",
+        "h_msig_2mass",
+        "k_m_2mass",
+        "k_msig_2mass",
+    ):
+        assert col in ALLWISE_SELCOLS
+        assert col in plugin.build_allwise_adql(cand)
     assert rec["w4_cirrus_2arcmin_variance"] == pytest.approx(16.0)
     assert rec["w1_slope_mag_yr"] == pytest.approx(0.05, abs=1e-4)
     assert rec["w2_slope_mag_yr"] == pytest.approx(0.05, abs=1e-4)
@@ -252,3 +278,51 @@ async def test_neowise_tap_mode_and_bright_high_pm_catwise_comotion(tmp_path: Pa
     lc = compute_neowise_lightcurve_stats(neo_rows)
     assert lc["baseline_years"] == pytest.approx(10.0)
     assert lc["w1_reduced_chi2"] == pytest.approx(0.0)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_neowise_default_maxrec_10000_and_truncated_stats_suppressed(tmp_path: Path) -> None:
+    """Default maxrec is 10000 and TRUNCATED_ABORT suppresses light-curve variability stats."""
+    assert NeowiseSurveyPlugin().maxrec == 10000
+
+    cand = CandidateRecord(candidate_id="NEP_STAR", ra_deg=270.0, dec_deg=66.5)
+    plugin = NeowiseSurveyPlugin(maxrec=3, use_gator=True)
+
+    allwise_xml = _votable_xml(["w1mpro", "w2mpro"], [[13.8, 13.8]])
+    cirrus_xml = _votable_xml(["w4sky"], [[10.0], [11.0]])
+    trunc_neo_xml = _votable_xml(
+        ["mjd", "w1mpro", "w1sigmpro", "w2mpro", "w2sigmpro", "qual_frame"],
+        [
+            [56700.0, 13.8, 0.02, 13.8, 0.02, 10],
+            [57700.0, 13.9, 0.02, 13.9, 0.02, 10],
+            [58700.0, 14.0, 0.02, 14.0, 0.02, 10],
+        ],
+    )
+
+    def _dispatch(request: httpx.Request) -> httpx.Response:
+        cat = request.url.params.get("catalog", "")
+        rad = float(request.url.params.get("radius", "3"))
+        if cat == "allwise_p3as_psd" and rad > 30.0:
+            return httpx.Response(200, text=cirrus_xml, headers={"content-type": "text/xml"})
+        if cat == "allwise_p3as_psd":
+            return httpx.Response(200, text=allwise_xml, headers={"content-type": "text/xml"})
+        return httpx.Response(200, text=trunc_neo_xml, headers={"content-type": "text/xml"})
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get(IRSA_GATOR_ENDPOINT).mock(side_effect=_dispatch)
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache",
+            )
+            payload = await plugin.fetch(cand, client)
+
+    assert payload.status == FetchStatus.TRUNCATED_ABORT
+    rec = payload.records[0]
+    assert rec["lightcurve_stats"]["status"] == "TRUNCATED_ABORT"
+    assert rec["w1_reduced_chi2"] is None
+    assert rec["w2_reduced_chi2"] is None
+    assert rec["w1_slope_mag_yr"] is None
+    assert rec["w2_slope_mag_yr"] is None
+    assert rec["stetson_j_w1_w2"] is None

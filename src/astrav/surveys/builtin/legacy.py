@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -32,6 +33,30 @@ TIER_RESOLUTION_ARCSEC: dict[str, float] = {
     "panstarrs1": 1.25,
     "2mass": 2.50,
 }
+
+
+@dataclass(frozen=True, slots=True)
+class _OpticalTierOutcome:
+    attempted: list[str] = field(default_factory=list)
+    statuses: dict[str, str] = field(default_factory=dict)
+    artifacts: dict[str, str] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    optical_tier: str | None = None
+    has_residual: bool = False
+    timed_out: bool = False
+    query_sha256: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _NirTierOutcome:
+    attempted: bool = False
+    nir_tier: str | None = None
+    resolution_key: str | None = None
+    statuses: dict[str, str] = field(default_factory=dict)
+    artifacts: dict[str, str] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    timed_out: bool = False
+    query_sha256: str = ""
 
 
 def build_hips2fits_url(
@@ -114,6 +139,206 @@ class LegacyDr10SurveyPlugin:
         self.mast_timeout_s = mast_timeout_s
         self.maxrec = maxrec
 
+    async def _run_optical(
+        self,
+        client: SurveyClientProtocol,
+        *,
+        cid: str,
+        ra: float,
+        dec: float,
+        fov_deg: float,
+    ) -> _OpticalTierOutcome:
+        attempted: list[str] = []
+        statuses: dict[str, str] = {}
+        arts: dict[str, str] = {}
+        warns: list[str] = []
+        optical_tier: str | None = None
+        has_resid = False
+        timed_out = False
+        query_sha = ""
+
+        if self.router.covers("legacy_dr10", ra, dec):
+            attempted.append("legacy_dr10")
+            leg_art = f"{cid}_legacy_dr10.fits"
+            resid_art = f"{cid}_legacy_dr10_resid.fits"
+            leg_p, resid_p = await asyncio.gather(
+                client.fetch_cutout(
+                    self.name,
+                    self.host,
+                    build_legacy_cutout_url(
+                        ra_deg=ra, dec_deg=dec, size_px=self.size_px, layer=self.layer
+                    ),
+                    candidate_id=cid,
+                    artifact_name=leg_art,
+                ),
+                client.fetch_cutout(
+                    f"{self.name}_resid",
+                    self.host,
+                    build_legacy_cutout_url(
+                        ra_deg=ra, dec_deg=dec, size_px=self.size_px, layer=self.residual_layer
+                    ),
+                    candidate_id=cid,
+                    artifact_name=resid_art,
+                ),
+            )
+            query_sha = leg_p.query_sha256
+            statuses["legacy_dr10"] = str(leg_p.status)
+            statuses["legacy_dr10_resid"] = str(resid_p.status)
+            warns.extend(leg_p.warnings)
+            warns.extend(resid_p.warnings)
+            if leg_p.status == FetchStatus.TIMEOUT_UNVERIFIED:
+                timed_out = True
+            elif leg_p.status == FetchStatus.OK and leg_art in leg_p.artifacts:
+                arts[leg_art] = leg_p.artifacts[leg_art]
+                arts["optical_fits"] = leg_p.artifacts[leg_art]
+                optical_tier = "legacy_dr10"
+                if resid_p.status == FetchStatus.OK and resid_art in resid_p.artifacts:
+                    arts["residual_fits"] = resid_p.artifacts[resid_art]
+                    has_resid = True
+                elif resid_p.status == FetchStatus.TIMEOUT_UNVERIFIED:
+                    timed_out = True
+
+        elif self.router.covers("decaps2", ra, dec):
+            attempted.append("decaps2")
+            decaps_art = f"{cid}_decaps2.fits"
+            decaps_p = await client.fetch_cutout(
+                "decaps2",
+                self.host,
+                build_legacy_cutout_url(
+                    ra_deg=ra, dec_deg=dec, size_px=self.size_px, layer="decaps2"
+                ),
+                candidate_id=cid,
+                artifact_name=decaps_art,
+            )
+            query_sha = decaps_p.query_sha256
+            statuses["decaps2"] = str(decaps_p.status)
+            warns.extend(decaps_p.warnings)
+            if decaps_p.status == FetchStatus.TIMEOUT_UNVERIFIED:
+                timed_out = True
+            elif decaps_p.status == FetchStatus.OK and decaps_art in decaps_p.artifacts:
+                arts["optical_fits"] = decaps_p.artifacts[decaps_art]
+                optical_tier = "decaps2"
+
+        if optical_tier is None and self.router.covers("panstarrs1", ra, dec):
+            attempted.append("panstarrs1")
+            ps1_art = f"{cid}_panstarrs1.fits"
+            ps1_p = await client.fetch_cutout(
+                "panstarrs1",
+                "alasky.cds.unistra.fr",
+                build_hips2fits_url(
+                    PANSTARRS1_I_HIPS,
+                    ra_deg=ra,
+                    dec_deg=dec,
+                    fov_deg=fov_deg,
+                    width_px=self.size_px,
+                    height_px=self.size_px,
+                ),
+                candidate_id=cid,
+                artifact_name=ps1_art,
+            )
+            query_sha = query_sha or ps1_p.query_sha256
+            statuses["panstarrs1"] = str(ps1_p.status)
+            warns.extend(ps1_p.warnings)
+            if ps1_p.status == FetchStatus.TIMEOUT_UNVERIFIED:
+                timed_out = True
+            elif ps1_p.status == FetchStatus.OK and ps1_art in ps1_p.artifacts:
+                arts["optical_fits"] = ps1_p.artifacts[ps1_art]
+                optical_tier = "panstarrs1"
+
+        return _OpticalTierOutcome(
+            attempted=attempted,
+            statuses=statuses,
+            artifacts=arts,
+            warnings=warns,
+            optical_tier=optical_tier,
+            has_residual=has_resid,
+            timed_out=timed_out,
+            query_sha256=query_sha,
+        )
+
+    async def _run_nir(
+        self,
+        client: SurveyClientProtocol,
+        *,
+        cid: str,
+        ra: float,
+        dec: float,
+        fov_deg: float,
+    ) -> _NirTierOutcome:
+        if not self.router.covers("vhs_ukidss", ra, dec):
+            return _NirTierOutcome()
+        nir_hips = VHS_KS_HIPS if dec <= 0.0 else UKIDSS_K_HIPS
+        nir_sub = "vhs" if dec <= 0.0 else "ukidss"
+        nir_art = f"{cid}_{nir_sub}_nir.fits"
+        nir_p = await client.fetch_cutout(
+            f"vhs_ukidss_{nir_sub}",
+            "alasky.cds.unistra.fr",
+            build_hips2fits_url(
+                nir_hips,
+                ra_deg=ra,
+                dec_deg=dec,
+                fov_deg=fov_deg,
+                width_px=self.size_px,
+                height_px=self.size_px,
+            ),
+            candidate_id=cid,
+            artifact_name=nir_art,
+        )
+        statuses = {"vhs_ukidss": str(nir_p.status)}
+        warns = list(nir_p.warnings)
+        if nir_p.status == FetchStatus.OK and nir_art in nir_p.artifacts:
+            return _NirTierOutcome(
+                attempted=True,
+                nir_tier=nir_sub,
+                resolution_key="vhs_ukidss",
+                statuses=statuses,
+                artifacts={"nir_fits": nir_p.artifacts[nir_art]},
+                warnings=warns,
+                timed_out=False,
+                query_sha256=nir_p.query_sha256,
+            )
+
+        tmass_art = f"{cid}_2mass_nir.fits"
+        tm_p = await client.fetch_cutout(
+            "2mass_k",
+            "alasky.cds.unistra.fr",
+            build_hips2fits_url(
+                TWOMASS_K_HIPS,
+                ra_deg=ra,
+                dec_deg=dec,
+                fov_deg=fov_deg,
+                width_px=self.size_px,
+                height_px=self.size_px,
+            ),
+            candidate_id=cid,
+            artifact_name=tmass_art,
+        )
+        statuses["2mass"] = str(tm_p.status)
+        warns.extend(tm_p.warnings)
+        if tm_p.status == FetchStatus.OK and tmass_art in tm_p.artifacts:
+            return _NirTierOutcome(
+                attempted=True,
+                nir_tier="2mass",
+                resolution_key="2mass",
+                statuses=statuses,
+                artifacts={"nir_fits": tm_p.artifacts[tmass_art]},
+                warnings=warns,
+                timed_out=False,
+                query_sha256=tm_p.query_sha256,
+            )
+
+        timed_out = (
+            nir_p.status == FetchStatus.TIMEOUT_UNVERIFIED
+            or tm_p.status == FetchStatus.TIMEOUT_UNVERIFIED
+        )
+        return _NirTierOutcome(
+            attempted=True,
+            statuses=statuses,
+            warnings=warns,
+            timed_out=timed_out,
+            query_sha256=nir_p.query_sha256,
+        )
+
     async def fetch(
         self,
         candidate: CandidateRecord,
@@ -124,17 +349,6 @@ class LegacyDr10SurveyPlugin:
         dec = candidate.dec_deg
         cid = candidate.candidate_id
         fov_deg = self.fov_arcsec / 3600.0
-
-        artifacts: dict[str, str] = {}
-        warnings: list[str] = []
-        tiers_attempted: list[str] = []
-        tiers_succeeded: list[str] = []
-        tier_statuses: dict[str, str] = {}
-        query_sha = ""
-        saw_truncated = False
-        saw_timeout = False
-        hst_obs_count = 0
-        jwst_obs_count = 0
 
         async def _run_mast() -> SurveyPayload | None:
             if not self.check_hst_jwst:
@@ -164,220 +378,38 @@ class LegacyDr10SurveyPlugin:
         async def _run_euclid() -> SurveyPayload | None:
             if not euclid_covered:
                 return None
-            euclid_url = build_hips2fits_url(
-                EUCLID_VIS_HIPS,
-                ra_deg=ra,
-                dec_deg=dec,
-                fov_deg=fov_deg,
-                width_px=self.size_px,
-                height_px=self.size_px,
-            )
             return await client.fetch_cutout(
                 "euclid_dr1",
                 "alasky.cds.unistra.fr",
-                euclid_url,
+                build_hips2fits_url(
+                    EUCLID_VIS_HIPS,
+                    ra_deg=ra,
+                    dec_deg=dec,
+                    fov_deg=fov_deg,
+                    width_px=self.size_px,
+                    height_px=self.size_px,
+                ),
                 candidate_id=cid,
                 artifact_name=f"{cid}_euclid_dr1.fits",
             )
 
-        async def _run_optical() -> tuple[
-            list[str],
-            dict[str, str],
-            dict[str, str],
-            list[str],
-            str | None,
-            bool,
-            bool,
-            str,
-        ]:
-            opt_attempted: list[str] = []
-            opt_statuses: dict[str, str] = {}
-            opt_arts: dict[str, str] = {}
-            opt_warns: list[str] = []
-            opt_tier: str | None = None
-            has_resid = False
-            opt_timeout = False
-            opt_sha = ""
-
-            if self.router.covers("legacy_dr10", ra, dec):
-                opt_attempted.append("legacy_dr10")
-                leg_art = f"{cid}_legacy_dr10.fits"
-                resid_art = f"{cid}_legacy_dr10_resid.fits"
-                leg_p, resid_p = await asyncio.gather(
-                    client.fetch_cutout(
-                        self.name,
-                        self.host,
-                        build_legacy_cutout_url(
-                            ra_deg=ra, dec_deg=dec, size_px=self.size_px, layer=self.layer
-                        ),
-                        candidate_id=cid,
-                        artifact_name=leg_art,
-                    ),
-                    client.fetch_cutout(
-                        f"{self.name}_resid",
-                        self.host,
-                        build_legacy_cutout_url(
-                            ra_deg=ra,
-                            dec_deg=dec,
-                            size_px=self.size_px,
-                            layer=self.residual_layer,
-                        ),
-                        candidate_id=cid,
-                        artifact_name=resid_art,
-                    ),
-                )
-                opt_sha = leg_p.query_sha256
-                opt_statuses["legacy_dr10"] = str(leg_p.status)
-                opt_statuses["legacy_dr10_resid"] = str(resid_p.status)
-                opt_warns.extend(leg_p.warnings)
-                opt_warns.extend(resid_p.warnings)
-                if leg_p.status == FetchStatus.TIMEOUT_UNVERIFIED:
-                    opt_timeout = True
-                elif leg_p.status == FetchStatus.OK and leg_art in leg_p.artifacts:
-                    opt_arts[leg_art] = leg_p.artifacts[leg_art]
-                    opt_arts["optical_fits"] = leg_p.artifacts[leg_art]
-                    opt_tier = "legacy_dr10"
-                    if resid_p.status == FetchStatus.OK and resid_art in resid_p.artifacts:
-                        opt_arts["residual_fits"] = resid_p.artifacts[resid_art]
-                        has_resid = True
-                    elif resid_p.status == FetchStatus.TIMEOUT_UNVERIFIED:
-                        opt_timeout = True
-
-            elif self.router.covers("decaps2", ra, dec):
-                opt_attempted.append("decaps2")
-                decaps_art = f"{cid}_decaps2.fits"
-                decaps_p = await client.fetch_cutout(
-                    "decaps2",
-                    self.host,
-                    build_legacy_cutout_url(
-                        ra_deg=ra, dec_deg=dec, size_px=self.size_px, layer="decaps2"
-                    ),
-                    candidate_id=cid,
-                    artifact_name=decaps_art,
-                )
-                opt_sha = decaps_p.query_sha256
-                opt_statuses["decaps2"] = str(decaps_p.status)
-                opt_warns.extend(decaps_p.warnings)
-                if decaps_p.status == FetchStatus.TIMEOUT_UNVERIFIED:
-                    opt_timeout = True
-                elif decaps_p.status == FetchStatus.OK and decaps_art in decaps_p.artifacts:
-                    opt_arts["optical_fits"] = decaps_p.artifacts[decaps_art]
-                    opt_tier = "decaps2"
-
-            if opt_tier is None and self.router.covers("panstarrs1", ra, dec):
-                opt_attempted.append("panstarrs1")
-                ps1_art = f"{cid}_panstarrs1.fits"
-                ps1_p = await client.fetch_cutout(
-                    "panstarrs1",
-                    "alasky.cds.unistra.fr",
-                    build_hips2fits_url(
-                        PANSTARRS1_I_HIPS,
-                        ra_deg=ra,
-                        dec_deg=dec,
-                        fov_deg=fov_deg,
-                        width_px=self.size_px,
-                        height_px=self.size_px,
-                    ),
-                    candidate_id=cid,
-                    artifact_name=ps1_art,
-                )
-                opt_sha = opt_sha or ps1_p.query_sha256
-                opt_statuses["panstarrs1"] = str(ps1_p.status)
-                opt_warns.extend(ps1_p.warnings)
-                if ps1_p.status == FetchStatus.TIMEOUT_UNVERIFIED:
-                    opt_timeout = True
-                elif ps1_p.status == FetchStatus.OK and ps1_art in ps1_p.artifacts:
-                    opt_arts["optical_fits"] = ps1_p.artifacts[ps1_art]
-                    opt_tier = "panstarrs1"
-
-            return (
-                opt_attempted,
-                opt_statuses,
-                opt_arts,
-                opt_warns,
-                opt_tier,
-                has_resid,
-                opt_timeout,
-                opt_sha,
-            )
-
-        async def _run_nir() -> tuple[
-            bool, str | None, str | None, dict[str, str], dict[str, str], list[str], bool, str
-        ]:
-            if not self.router.covers("vhs_ukidss", ra, dec):
-                return False, None, None, {}, {}, [], False, ""
-            nir_hips = VHS_KS_HIPS if dec <= 0.0 else UKIDSS_K_HIPS
-            nir_sub = "vhs" if dec <= 0.0 else "ukidss"
-            nir_art = f"{cid}_{nir_sub}_nir.fits"
-            nir_p = await client.fetch_cutout(
-                f"vhs_ukidss_{nir_sub}",
-                "alasky.cds.unistra.fr",
-                build_hips2fits_url(
-                    nir_hips,
-                    ra_deg=ra,
-                    dec_deg=dec,
-                    fov_deg=fov_deg,
-                    width_px=self.size_px,
-                    height_px=self.size_px,
-                ),
-                candidate_id=cid,
-                artifact_name=nir_art,
-            )
-            statuses_out = {"vhs_ukidss": str(nir_p.status)}
-            warns_out = list(nir_p.warnings)
-            if nir_p.status == FetchStatus.OK and nir_art in nir_p.artifacts:
-                return (
-                    True,
-                    nir_sub,
-                    "vhs_ukidss",
-                    statuses_out,
-                    {"nir_fits": nir_p.artifacts[nir_art]},
-                    warns_out,
-                    False,
-                    nir_p.query_sha256,
-                )
-
-            # Fallback to 2MASS K-band via CDS hips2fits outside VHS/UKIDSS LAS footprint.
-            tmass_art = f"{cid}_2mass_nir.fits"
-            tm_p = await client.fetch_cutout(
-                "2mass_k",
-                "alasky.cds.unistra.fr",
-                build_hips2fits_url(
-                    TWOMASS_K_HIPS,
-                    ra_deg=ra,
-                    dec_deg=dec,
-                    fov_deg=fov_deg,
-                    width_px=self.size_px,
-                    height_px=self.size_px,
-                ),
-                candidate_id=cid,
-                artifact_name=tmass_art,
-            )
-            statuses_out["2mass"] = str(tm_p.status)
-            warns_out.extend(tm_p.warnings)
-            if tm_p.status == FetchStatus.OK and tmass_art in tm_p.artifacts:
-                return (
-                    True,
-                    "2mass",
-                    "2mass",
-                    statuses_out,
-                    {"nir_fits": tm_p.artifacts[tmass_art]},
-                    warns_out,
-                    False,
-                    tm_p.query_sha256,
-                )
-            nir_to = (
-                nir_p.status == FetchStatus.TIMEOUT_UNVERIFIED
-                or tm_p.status == FetchStatus.TIMEOUT_UNVERIFIED
-            )
-            return True, None, None, statuses_out, {}, warns_out, nir_to, nir_p.query_sha256
-
         mast_payload, euclid_payload, opt_res, nir_res = await asyncio.gather(
             _run_mast(),
             _run_euclid(),
-            _run_optical(),
-            _run_nir(),
+            self._run_optical(client, cid=cid, ra=ra, dec=dec, fov_deg=fov_deg),
+            self._run_nir(client, cid=cid, ra=ra, dec=dec, fov_deg=fov_deg),
         )
+
+        artifacts: dict[str, str] = {}
+        warnings: list[str] = []
+        tiers_attempted: list[str] = []
+        tiers_succeeded: list[str] = []
+        tier_statuses: dict[str, str] = {}
+        query_sha = ""
+        saw_truncated = False
+        saw_timeout = False
+        hst_obs_count = 0
+        jwst_obs_count = 0
 
         if mast_payload is not None:
             tiers_attempted.append("hst_jwst")
@@ -412,55 +444,33 @@ class LegacyDr10SurveyPlugin:
                 artifacts["euclid_fits"] = euclid_payload.artifacts[e_art]
                 tiers_succeeded.append("euclid_dr1")
 
-        (
-            opt_attempted,
-            opt_statuses,
-            opt_arts,
-            opt_warns,
-            optical_tier,
-            has_residual,
-            opt_timeout,
-            opt_sha,
-        ) = opt_res
-        tiers_attempted.extend(opt_attempted)
-        tier_statuses.update(opt_statuses)
-        artifacts.update(opt_arts)
-        warnings.extend(opt_warns)
-        query_sha = query_sha or opt_sha
-        if opt_timeout:
+        tiers_attempted.extend(opt_res.attempted)
+        tier_statuses.update(opt_res.statuses)
+        artifacts.update(opt_res.artifacts)
+        warnings.extend(opt_res.warnings)
+        query_sha = query_sha or opt_res.query_sha256
+        if opt_res.timed_out:
             saw_timeout = True
-        if optical_tier is not None:
-            tiers_succeeded.append(optical_tier)
+        if opt_res.optical_tier is not None:
+            tiers_succeeded.append(opt_res.optical_tier)
 
-        (
-            nir_tried,
-            nir_tier,
-            nir_res_key,
-            nir_statuses,
-            nir_arts,
-            nir_warns,
-            nir_timeout,
-            nir_sha,
-        ) = nir_res
-        if nir_tried:
+        if nir_res.attempted:
             tiers_attempted.append("vhs_ukidss")
-            tier_statuses.update(nir_statuses)
-            artifacts.update(nir_arts)
-            warnings.extend(nir_warns)
-            query_sha = query_sha or nir_sha
-            if nir_timeout:
+            tier_statuses.update(nir_res.statuses)
+            artifacts.update(nir_res.artifacts)
+            warnings.extend(nir_res.warnings)
+            query_sha = query_sha or nir_res.query_sha256
+            if nir_res.timed_out:
                 saw_timeout = True
-            if nir_res_key is not None:
-                tiers_succeeded.append(nir_res_key)
+            if nir_res.resolution_key is not None:
+                tiers_succeeded.append(nir_res.resolution_key)
 
         resolutions = [
             (TIER_RESOLUTION_ARCSEC[t], t) for t in tiers_succeeded if t in TIER_RESOLUTION_ARCSEC
         ]
-        if resolutions:
-            best_res_arcsec, best_tier = min(resolutions, key=lambda pair: pair[0])
-        else:
-            best_res_arcsec = None
-            best_tier = None
+        best_res_arcsec, best_tier = (
+            min(resolutions, key=lambda pair: pair[0]) if resolutions else (None, None)
+        )
 
         if saw_truncated:
             status = FetchStatus.TRUNCATED_ABORT
@@ -474,9 +484,9 @@ class LegacyDr10SurveyPlugin:
         summary_record: dict[str, Any] = {
             "best_tier": best_tier,
             "deblending_resolution_arcsec": best_res_arcsec,
-            "optical_tier": optical_tier,
-            "nir_tier": nir_tier,
-            "has_residual": has_residual,
+            "optical_tier": opt_res.optical_tier,
+            "nir_tier": nir_res.nir_tier,
+            "has_residual": opt_res.has_residual,
             "euclid_covered": euclid_covered,
             "hst_obs_count": hst_obs_count,
             "jwst_obs_count": jwst_obs_count,

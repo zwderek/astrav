@@ -5,10 +5,9 @@ from __future__ import annotations
 import ast
 import importlib
 import json
-import subprocess
-import sys
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import BaseModel
@@ -140,23 +139,16 @@ def test_cli_uses_stdlib_argparse_only() -> None:
     assert not modules & {"click", "typer", "rich", "fire", "docopt"}
 
 
-def test_runtime_import_graph_is_air_gapped() -> None:
-    code = (
-        "import sys, json\n"
-        "import astrav.guardrails.cli, astrav.guardrails.registry\n"
-        "roots = {m.split('.', 1)[0] for m in sys.modules}\n"
-        "print(json.dumps({'roots': sorted(roots),"
-        " 'pyplot': 'matplotlib.pyplot' in sys.modules,"
-        " 'astrav': sorted(m for m in sys.modules if m.startswith('astrav.'))}))\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", code], capture_output=True, text=True, check=True, timeout=120
-    )
-    report = json.loads(proc.stdout.strip().splitlines()[-1])
-    leaked = sorted(set(report["roots"]) & PLANE_B_FORBIDDEN_ROOTS)
+def test_runtime_import_graph_is_air_gapped(
+    plane_b_subprocess_report: dict[str, Any],
+) -> None:
+    leaked = sorted(set(plane_b_subprocess_report["roots"]) & PLANE_B_FORBIDDEN_ROOTS)
     assert leaked == [], f"Plane B import graph leaked: {leaked}"
-    assert report["pyplot"] is False
-    assert all(m.startswith(("astrav.core", "astrav.guardrails")) for m in report["astrav"])
+    assert plane_b_subprocess_report["pyplot"] is False
+    assert all(
+        m.startswith(("astrav.core", "astrav.guardrails"))
+        for m in plane_b_subprocess_report["astrav"]
+    )
 
 
 def test_plane_b_layout_contract_single_source() -> None:

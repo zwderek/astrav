@@ -38,7 +38,7 @@ from astrav.stores.state_postgres import ACQUIRE_LEASE_SQL, CLAIM_NEXT_CANDIDATE
 from astrav.stores.state_slurm import SlurmShardStateStore
 from astrav.stores.state_sqlite import SqliteStateStore
 from astrav.stores.telemetry import JsonlSpanWriter
-from astrav.ui.review_app import build_readonly_sqlite_uri, open_immutable_sqlite
+from astrav.ui.data import build_readonly_sqlite_uri, open_immutable_sqlite
 
 
 @pytest.mark.unit
@@ -314,18 +314,46 @@ def test_sources_coldcase_and_preregistered_duckdb_sweep(tmp_path: Path) -> None
 @pytest.mark.unit
 def test_runtime_composition_and_plane_b_staging_e2e(tmp_path: Path) -> None:
     """Verify ``build_runtime`` backend routing and ``stage_plane_b_batch`` -> Plane B execution."""
+    from astrav.core.schemas import SandboxBatchRequest, SandboxBatchResult
     from astrav.core.settings import AstraSettings, ComputeSettings, StorageSettings
+    from astrav.guardrails.cli import run_batch as run_plane_b_batch
     from astrav.pipeline.runtime import build_runtime
     from astrav.pipeline.staging import execute_plane_b_batch, stage_plane_b_batch
     from astrav.sandbox.runners import ApptainerHpcSandboxRunner, LocalVenvSandboxRunner
     from astrav.stores.ledgers import InMemoryCostLedger
     from astrav.stores.state_slurm import SlurmShardStateStore
 
+    class _FastRunner:
+        def run_batch(self, request: SandboxBatchRequest) -> SandboxBatchResult:
+            out_dir = Path(request.output_dir).resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            manifest = out_dir / "_request" / "batch.json"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text(request.to_strict_json() + "\n", encoding="utf-8")
+            run_plane_b_batch(manifest, out_dir, contact_sheets=False)
+            return SandboxBatchResult.model_validate_json(
+                (out_dir / "result.json").read_text(encoding="utf-8")
+            )
+
+        def container_digest(self) -> str:
+            return "in-process:fast"
+
     hpc_settings = AstraSettings(profile="hpc_slurm")
     hpc_rt = build_runtime(hpc_settings, run_id="hpc_test", initialize_store=False)
     assert isinstance(hpc_rt.state_store, SlurmShardStateStore)
     assert isinstance(hpc_rt.sandbox_runner, ApptainerHpcSandboxRunner)
     assert isinstance(hpc_rt.cost_ledger, InMemoryCostLedger)
+    apptainer_cmd = hpc_rt.sandbox_runner.build_command(tmp_path / "in", tmp_path / "out")
+    assert "/usr/local/bin/sandbox-entrypoint.sh" in apptainer_cmd
+    env_idx = apptainer_cmd.index("--env") + 1
+    for expected_env in (
+        "MKL_NUM_THREADS=1",
+        "MPLCONFIGDIR=/tmp/mpl",
+        "ASTROPY_CONFIG_DIR=/opt/astrav/config/astropy",
+        "ASTROPY_CACHE_DIR=/tmp/astropy_cache",
+        "HOME=/tmp",
+    ):
+        assert expected_env in apptainer_cmd[env_idx]
     hpc_rt.close()
 
     local_settings = AstraSettings(
@@ -339,6 +367,9 @@ def test_runtime_composition_and_plane_b_staging_e2e(tmp_path: Path) -> None:
     rt = build_runtime(local_settings, run_id="stage_e2e")
     try:
         assert isinstance(rt.sandbox_runner, LocalVenvSandboxRunner)
+        assert "astrav.guardrails.cli" in rt.sandbox_runner.build_command(
+            tmp_path / "batch.json", tmp_path / "out"
+        )
         cand = CandidateRecord(candidate_id="staged_star", ra_deg=180.0, dec_deg=10.0)
         rt.artifact_store.write_json(
             "stage_e2e",
@@ -366,7 +397,7 @@ def test_runtime_composition_and_plane_b_staging_e2e(tmp_path: Path) -> None:
             output_dir=tmp_path / "runs" / "stage_e2e" / "sandbox_out",
             falsifiers=["sed_grid_bic", "hotdog_blend_prior"],
         )
-        packets, metrics_sha = execute_plane_b_batch(req, rt.sandbox_runner)
+        packets, metrics_sha = execute_plane_b_batch(req, _FastRunner())
         assert "staged_star" in packets
         assert len(metrics_sha) == 64
     finally:

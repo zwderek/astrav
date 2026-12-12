@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import re
 from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from astrav.core.plugins import SurveyPlugin
@@ -69,6 +71,37 @@ def select_covering_plugins(
     return [plugin for plugin in plugins if plugin_covers_candidate(plugin, candidate, router)]
 
 
+def _persist_payload_cutouts(
+    *,
+    run_id: str,
+    candidate_id: str,
+    plugin_name: str,
+    payload: SurveyPayload,
+    artifact_store: ArtifactStore,
+) -> SurveyPayload:
+    """Persist local cutout blobs into ``ArtifactStore`` so remote S3/HPC workers can stage them."""
+    if not payload.artifacts:
+        return payload
+    seen_sources: dict[Path, str] = {}
+    stored_artifacts: dict[str, str] = {}
+    for art_key, art_path in payload.artifacts.items():
+        local_file = Path(str(art_path))
+        if local_file.is_file():
+            resolved = local_file.resolve()
+            if resolved not in seen_sources:
+                safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", str(art_key)).strip("_") or "cutout"
+                if not safe_name.lower().endswith((".fits", ".fits.fz")):
+                    safe_name = f"{safe_name}.fits"
+                rel_path = f"{candidate_id}/raw/cutouts/{plugin_name}_{safe_name}"
+                seen_sources[resolved] = artifact_store.write_bytes(
+                    run_id, rel_path, resolved.read_bytes()
+                )
+            stored_artifacts[art_key] = seen_sources[resolved]
+        else:
+            stored_artifacts[art_key] = str(art_path)
+    return payload.model_copy(update={"artifacts": stored_artifacts})
+
+
 async def harvest_candidate(
     *,
     run_id: str,
@@ -100,7 +133,16 @@ async def harvest_candidate(
 
     payloads: list[SurveyPayload] = []
     for plugin in covering:
-        payload = pre_map[plugin.name] if plugin.name in pre_map else fetched_by_name[plugin.name]
+        raw_payload = (
+            pre_map[plugin.name] if plugin.name in pre_map else fetched_by_name[plugin.name]
+        )
+        payload = _persist_payload_cutouts(
+            run_id=run_id,
+            candidate_id=candidate.candidate_id,
+            plugin_name=plugin.name,
+            payload=raw_payload,
+            artifact_store=artifact_store,
+        )
         payloads.append(payload)
         artifact_store.write_json(
             run_id,

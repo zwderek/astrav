@@ -35,6 +35,7 @@ from astrav.guardrails import CUTOUT_SUFFIX
 FloatArray = npt.NDArray[np.float64]
 
 MAX_CUTOUT_SIDE_PX = 256
+DEFAULT_RESIDUAL_SEARCH_RADIUS_PX = 45.0
 MAX_CONTACT_SHEET_PX = 1024
 DEFAULT_CONTACT_SHEET_WIDTH_PX = 960
 DEFAULT_CONTACT_SHEET_HEIGHT_PX = 640
@@ -709,8 +710,17 @@ def render_contact_sheet(
     return out_path
 
 
+_RADIO_BAND_TOKENS: tuple[str, ...] = ("vlass", "racs", "lotss", "radio", "first", "nvss")
+
+
 def _is_residual_band(band: str) -> bool:
     return "resid" in band.strip().lower()
+
+
+def is_radio_band(band: str) -> bool:
+    """Return True when ``band`` denotes a radio survey cutout (radio-quiet FGK target)."""
+    low = band.strip().lower()
+    return any(token in low for token in _RADIO_BAND_TOKENS)
 
 
 class CutoutApertureFalsifier:
@@ -723,9 +733,16 @@ class CutoutApertureFalsifier:
         ".fits.fz cutouts (read-only, offline)."
     )
 
-    def __init__(self, *, min_snr: float = 5.0, max_centroid_offset_px: float = 1.5) -> None:
+    def __init__(
+        self,
+        *,
+        min_snr: float = 5.0,
+        max_centroid_offset_px: float = 1.5,
+        residual_search_radius_px: float = DEFAULT_RESIDUAL_SEARCH_RADIUS_PX,
+    ) -> None:
         self.min_snr = min_snr
         self.max_centroid_offset_px = max_centroid_offset_px
+        self.residual_search_radius_px = residual_search_radius_px
 
     def run(self, candidate: CandidateRecord, artifact_dir: Path) -> FalsifierOutput:
         """Measure every ``*.fits.fz`` cutout in ``artifact_dir``."""
@@ -748,12 +765,14 @@ class CutoutApertureFalsifier:
             if result.n_nonfinite:
                 flags.append(f"NONFINITE_PIXELS:{band}")
             if _is_residual_band(band):
-                res = detect_off_source_residuals(image)
+                res = detect_off_source_residuals(
+                    image, search_radius_px=self.residual_search_radius_px
+                )
                 metrics[f"{band}.off_source_residual_count"] = float(res.n_off_source_detections)
                 metrics[f"{band}.off_source_residual_max_snr"] = float(res.max_off_source_snr)
                 if res.has_off_source_residual:
                     flags.append(f"OFF_SOURCE_RESIDUAL:{band}")
-            else:
+            elif not is_radio_band(band):
                 if result.aperture_snr < self.min_snr:
                     flags.append(f"LOW_SNR:{band}")
                 if result.centroid_offset_px > self.max_centroid_offset_px:

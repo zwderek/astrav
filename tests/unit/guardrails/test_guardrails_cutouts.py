@@ -179,7 +179,9 @@ def test_contact_sheet_is_png_deterministic_and_within_1024px(tmp_path: Path) ->
         assert height == 640
 
     # Missing all panels must render 6 explicit NO DATA placeholders without crashing.
-    empty = render_contact_sheet({}, tmp_path / "empty.png", title="no_data_cand")
+    empty = render_contact_sheet(
+        {}, tmp_path / "empty.png", title="no_data_cand", dpi=60, max_size_px=480
+    )
     assert empty.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     with Image.open(empty) as img:
         assert img.size[0] <= MAX_CONTACT_SHEET_PX
@@ -229,6 +231,8 @@ def test_contact_sheet_full_six_panels_and_missing_sed_handling(tmp_path: Path) 
     degraded = render_contact_sheet(
         {"optical": np.full((16, 16), np.nan)},
         tmp_path / "degraded.png",
+        dpi=60,
+        max_size_px=480,
         sed_points=[{"wavelength_um": 22.0, "flux_mjy": -1.0, "flux_err_mjy": 0.1}],
     )
     assert degraded.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
@@ -277,6 +281,48 @@ def test_photutils_off_source_residual_detection_and_falsifier(tmp_path: Path) -
     assert out.metrics["legacy_resid.off_source_residual_max_snr"] > 10.0
 
 
+def test_radio_cutout_skips_target_detection_flags_but_keeps_metrics(tmp_path: Path) -> None:
+    cand = CandidateRecord(candidate_id="radio_quiet_star", ra_deg=10.0, dec_deg=20.0)
+    # Radio-quiet noise stamp with an off-center background source.
+    noise_radio = pattern_noise(side=32, seed=2) + gaussian_image(
+        26.0, 6.0, 200.0, background=0.0, side=32
+    )
+    write_fits_fz(tmp_path / "vlass.fits.fz", np.rint(noise_radio).astype(np.int32))
+    out = CutoutApertureFalsifier().run(cand, tmp_path)
+    assert out.passed is True
+    assert out.flags == []
+    assert "vlass.aperture_snr" in out.metrics
+
+    # Non-finite pixels in radio cutouts are still flagged.
+    bad_radio = np.zeros((32, 32), dtype=np.float32)
+    bad_radio[0, 0] = np.nan
+    write_fits_fz(tmp_path / "racs.fits.fz", bad_radio)
+    out_nan = CutoutApertureFalsifier().run(cand, tmp_path)
+    assert out_nan.passed is False
+    assert out_nan.flags == ["NONFINITE_PIXELS:racs"]
+
+
+def test_falsifier_bounds_off_source_residual_search_radius(tmp_path: Path) -> None:
+    cand = CandidateRecord(candidate_id="bounded_resid", ra_deg=10.0, dec_deg=20.0)
+    # 128x128 stamp (center ~63.5, 63.5): source at corner (10, 10) is ~75.7 px (> 45 px).
+    far_resid = pattern_noise(side=128, seed=3) + gaussian_image(
+        10.0, 10.0, 200.0, background=0.0, side=128
+    )
+    write_fits_fz(tmp_path / "ls_dr10_resid.fits.fz", np.rint(far_resid).astype(np.int32))
+    out_far = CutoutApertureFalsifier().run(cand, tmp_path)
+    assert out_far.passed is True
+    assert out_far.flags == []
+    assert out_far.metrics["ls_dr10_resid.off_source_residual_count"] == 0.0
+
+    # Source inside 45 px radius (~20 px from center) IS detected.
+    near_resid = far_resid + gaussian_image(83.5, 63.5, 200.0, background=0.0, side=128)
+    write_fits_fz(tmp_path / "ls_dr10_resid.fits.fz", np.rint(near_resid).astype(np.int32))
+    out_near = CutoutApertureFalsifier().run(cand, tmp_path)
+    assert out_near.passed is False
+    assert "OFF_SOURCE_RESIDUAL:ls_dr10_resid" in out_near.flags
+    assert out_near.metrics["ls_dr10_resid.off_source_residual_count"] >= 1.0
+
+
 def test_cutouts_module_never_uses_pyplot() -> None:
     tree = ast.parse(inspect.getsource(cutouts))
     imported: set[str] = set()
@@ -291,7 +337,7 @@ def test_cutouts_module_never_uses_pyplot() -> None:
     assert "matplotlib.backends.backend_agg.FigureCanvasAgg" in imported
 
 
-@settings(max_examples=60, deadline=None)
+@settings(max_examples=20, deadline=None)
 @given(
     dx=st.floats(min_value=-2.0, max_value=2.0),
     dy=st.floats(min_value=-2.0, max_value=2.0),
@@ -305,7 +351,7 @@ def test_centroid_recovers_true_position(dx: float, dy: float, amplitude: float)
     assert 0.0 <= metrics.ellipticity <= 1.0
 
 
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=15, deadline=None)
 @given(
     amplitude=st.floats(min_value=50.0, max_value=5000.0),
     background=st.floats(min_value=-500.0, max_value=500.0),

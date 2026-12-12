@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -25,6 +26,18 @@ CASDA_TAP_ENDPOINT = "https://casda.csiro.au/casda_vo_tools/tap/sync"
 CASDA_SODA_ENDPOINT = "https://casda.csiro.au/casda_data_access/soda/sync"
 LOTSS_CUTOUT_ENDPOINT = "https://lofar-surveys.org/dr2-cutout.fits"
 DEFAULT_RADIO_APERTURE_ARCSEC = 12.0
+
+
+@dataclass(frozen=True, slots=True)
+class _RadioSurveyOutcome:
+    name: str
+    info: dict[str, Any]
+    artifacts: dict[str, str] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    truncated: bool = False
+    timed_out: bool = False
+    succeeded: bool = False
+    query_sha256: str = ""
 
 
 def build_vlass_discovery_adql(
@@ -294,6 +307,242 @@ class RadioCutoutSurveyPlugin:
             maxrec=self.maxrec,
         )
 
+    async def _fetch_and_measure_cutout(
+        self,
+        client: SurveyClientProtocol,
+        *,
+        survey_name: str,
+        host: str,
+        url: str,
+        cid: str,
+        ra: float,
+        dec: float,
+        extra_meta: dict[str, Any] | None = None,
+        base_warnings: list[str] | None = None,
+        query_sha: str = "",
+    ) -> _RadioSurveyOutcome:
+        art_name = f"{cid}_{survey_name}.fits"
+        cut = await client.fetch_cutout(
+            f"{survey_name}_cutout",
+            host,
+            url,
+            candidate_id=cid,
+            artifact_name=art_name,
+        )
+        warns = [*(base_warnings or []), *cut.warnings]
+        sha = query_sha or cut.query_sha256
+        meta = dict(extra_meta or {})
+        if cut.status == FetchStatus.TIMEOUT_UNVERIFIED:
+            return _RadioSurveyOutcome(
+                name=survey_name,
+                info={"status": str(cut.status), **meta},
+                warnings=warns,
+                timed_out=True,
+                query_sha256=sha,
+            )
+        if cut.status == FetchStatus.OK and art_name in cut.artifacts:
+            path = cut.artifacts[art_name]
+            metrics = measure_radio_cutout_snr(
+                path,
+                ra_deg=ra,
+                dec_deg=dec,
+                aperture_radius_arcsec=self.aperture_radius_arcsec,
+            )
+            metrics["status"] = str(FetchStatus.OK)
+            metrics.update(meta)
+            return _RadioSurveyOutcome(
+                name=survey_name,
+                info=metrics,
+                artifacts={art_name: path},
+                warnings=warns,
+                succeeded=True,
+                query_sha256=sha,
+            )
+        return _RadioSurveyOutcome(
+            name=survey_name,
+            info={"status": str(cut.status), **meta},
+            warnings=warns,
+            query_sha256=sha,
+        )
+
+    async def _run_vlass(
+        self,
+        client: SurveyClientProtocol,
+        *,
+        cid: str,
+        ra: float,
+        dec: float,
+    ) -> _RadioSurveyOutcome:
+        host = "ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca"
+        disc = await self._query_tap_votable(
+            client,
+            "vlass_cadc_sia",
+            host,
+            CADC_TAP_ENDPOINT,
+            build_vlass_discovery_adql(ra, dec, radius_arcsec=self.radius_arcsec),
+            candidate_id=cid,
+        )
+        warns = list(disc.warnings)
+        if disc.status == FetchStatus.TRUNCATED_ABORT:
+            return _RadioSurveyOutcome(
+                name="vlass",
+                info={"status": str(disc.status)},
+                warnings=warns,
+                truncated=True,
+                query_sha256=disc.query_sha256,
+            )
+        if disc.status == FetchStatus.TIMEOUT_UNVERIFIED:
+            return _RadioSurveyOutcome(
+                name="vlass",
+                info={"status": str(disc.status)},
+                warnings=warns,
+                timed_out=True,
+                query_sha256=disc.query_sha256,
+            )
+        if disc.status != FetchStatus.OK or not disc.records:
+            return _RadioSurveyOutcome(
+                name="vlass",
+                info={"status": str(disc.status)},
+                warnings=warns,
+                query_sha256=disc.query_sha256,
+            )
+
+        rec0 = disc.records[0]
+        pub_id = str(
+            rec0.get("obs_publisher_did")
+            or rec0.get("publisherID")
+            or rec0.get("publisherid")
+            or ""
+        ).strip()
+        if not pub_id:
+            return _RadioSurveyOutcome(
+                name="vlass",
+                info={"status": str(FetchStatus.EMPTY_VERIFIED)},
+                warnings=warns,
+                query_sha256=disc.query_sha256,
+            )
+
+        soda_id = pub_id
+        if pub_id.startswith("ivo://cadc"):
+            dl_url = f"{CADC_DATALINK_ENDPOINT}?ID={quote(pub_id, safe='')}"
+            dl_art = f"{cid}_vlass_datalink.xml"
+            dl_p = await client.fetch_cutout(
+                "vlass_cadc_datalink",
+                host,
+                dl_url,
+                candidate_id=cid,
+                artifact_name=dl_art,
+            )
+            if dl_p.status == FetchStatus.OK and dl_art in dl_p.artifacts:
+                dl_text = Path(dl_p.artifacts[dl_art]).read_text(encoding="utf-8", errors="replace")
+                resolved_id = extract_cadc_soda_id(dl_text)
+                if resolved_id:
+                    soda_id = resolved_id
+
+        soda_url = build_cadc_soda_url(
+            soda_id, ra_deg=ra, dec_deg=dec, radius_arcsec=self.radius_arcsec
+        )
+        return await self._fetch_and_measure_cutout(
+            client,
+            survey_name="vlass",
+            host=host,
+            url=soda_url,
+            cid=cid,
+            ra=ra,
+            dec=dec,
+            extra_meta={"publisher_id": pub_id},
+            base_warnings=warns,
+            query_sha=disc.query_sha256,
+        )
+
+    async def _run_racs(
+        self,
+        client: SurveyClientProtocol,
+        *,
+        cid: str,
+        ra: float,
+        dec: float,
+    ) -> _RadioSurveyOutcome:
+        host = "casda.csiro.au"
+        disc = await self._query_tap_votable(
+            client,
+            "racs_casda_sia",
+            host,
+            CASDA_TAP_ENDPOINT,
+            build_racs_discovery_adql(ra, dec, radius_arcsec=self.radius_arcsec),
+            candidate_id=cid,
+        )
+        warns = list(disc.warnings)
+        if disc.status == FetchStatus.TRUNCATED_ABORT:
+            return _RadioSurveyOutcome(
+                name="racs",
+                info={"status": str(disc.status)},
+                warnings=warns,
+                truncated=True,
+                query_sha256=disc.query_sha256,
+            )
+        if disc.status == FetchStatus.TIMEOUT_UNVERIFIED:
+            return _RadioSurveyOutcome(
+                name="racs",
+                info={"status": str(disc.status)},
+                warnings=warns,
+                timed_out=True,
+                query_sha256=disc.query_sha256,
+            )
+        if disc.status != FetchStatus.OK or not disc.records:
+            return _RadioSurveyOutcome(
+                name="racs",
+                info={"status": str(disc.status)},
+                warnings=warns,
+                query_sha256=disc.query_sha256,
+            )
+
+        pub_did = str(disc.records[0].get("obs_publisher_did") or "").strip()
+        access_url = str(disc.records[0].get("access_url") or "").strip()
+        cutout_url = (
+            build_casda_soda_url(pub_did, ra_deg=ra, dec_deg=dec, radius_arcsec=self.radius_arcsec)
+            if pub_did
+            else access_url
+        )
+        if not cutout_url:
+            return _RadioSurveyOutcome(
+                name="racs",
+                info={"status": str(FetchStatus.EMPTY_VERIFIED)},
+                warnings=warns,
+                query_sha256=disc.query_sha256,
+            )
+
+        return await self._fetch_and_measure_cutout(
+            client,
+            survey_name="racs",
+            host=host,
+            url=cutout_url,
+            cid=cid,
+            ra=ra,
+            dec=dec,
+            extra_meta={"obs_publisher_did": pub_did},
+            base_warnings=warns,
+            query_sha=disc.query_sha256,
+        )
+
+    async def _run_lotss(
+        self,
+        client: SurveyClientProtocol,
+        *,
+        cid: str,
+        ra: float,
+        dec: float,
+    ) -> _RadioSurveyOutcome:
+        return await self._fetch_and_measure_cutout(
+            client,
+            survey_name="lotss",
+            host="lofar-surveys.org",
+            url=build_lotss_cutout_url(ra, dec, radius_arcsec=self.radius_arcsec),
+            cid=cid,
+            ra=ra,
+            dec=dec,
+        )
+
     async def fetch(
         self,
         candidate: CandidateRecord,
@@ -304,322 +553,17 @@ class RadioCutoutSurveyPlugin:
         dec = candidate.dec_deg
         cid = candidate.candidate_id
 
-        async def _run_vlass() -> tuple[
-            str, dict[str, Any], dict[str, str], list[str], bool, bool, bool, str
-        ]:
-            disc = await self._query_tap_votable(
-                client,
-                "vlass_cadc_sia",
-                "ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca",
-                CADC_TAP_ENDPOINT,
-                build_vlass_discovery_adql(ra, dec, radius_arcsec=self.radius_arcsec),
-                candidate_id=cid,
-            )
-            warns = list(disc.warnings)
-            if disc.status == FetchStatus.TRUNCATED_ABORT:
-                return (
-                    "vlass",
-                    {"status": str(disc.status)},
-                    {},
-                    warns,
-                    True,
-                    False,
-                    False,
-                    disc.query_sha256,
-                )
-            if disc.status == FetchStatus.TIMEOUT_UNVERIFIED:
-                return (
-                    "vlass",
-                    {"status": str(disc.status)},
-                    {},
-                    warns,
-                    False,
-                    True,
-                    False,
-                    disc.query_sha256,
-                )
-            if disc.status == FetchStatus.OK and disc.records:
-                rec0 = disc.records[0]
-                pub_id = str(
-                    rec0.get("obs_publisher_did")
-                    or rec0.get("publisherID")
-                    or rec0.get("publisherid")
-                    or ""
-                ).strip()
-                if pub_id:
-                    soda_id = pub_id
-                    if pub_id.startswith("ivo://cadc"):
-                        dl_url = f"{CADC_DATALINK_ENDPOINT}?ID={quote(pub_id, safe='')}"
-                        dl_art = f"{cid}_vlass_datalink.xml"
-                        dl_p = await client.fetch_cutout(
-                            "vlass_cadc_datalink",
-                            "ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca",
-                            dl_url,
-                            candidate_id=cid,
-                            artifact_name=dl_art,
-                        )
-                        if dl_p.status == FetchStatus.OK and dl_art in dl_p.artifacts:
-                            dl_text = Path(dl_p.artifacts[dl_art]).read_text(
-                                encoding="utf-8", errors="replace"
-                            )
-                            resolved_id = extract_cadc_soda_id(dl_text)
-                            if resolved_id:
-                                soda_id = resolved_id
-                    soda_url = build_cadc_soda_url(
-                        soda_id, ra_deg=ra, dec_deg=dec, radius_arcsec=self.radius_arcsec
-                    )
-                    art_name = f"{cid}_vlass.fits"
-                    cut = await client.fetch_cutout(
-                        "vlass_cutout",
-                        "ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca",
-                        soda_url,
-                        candidate_id=cid,
-                        artifact_name=art_name,
-                    )
-                    warns.extend(cut.warnings)
-                    if cut.status == FetchStatus.TIMEOUT_UNVERIFIED:
-                        return (
-                            "vlass",
-                            {"status": str(cut.status), "publisher_id": pub_id},
-                            {},
-                            warns,
-                            False,
-                            True,
-                            False,
-                            disc.query_sha256,
-                        )
-                    if cut.status == FetchStatus.OK and art_name in cut.artifacts:
-                        path = cut.artifacts[art_name]
-                        metrics = measure_radio_cutout_snr(
-                            path,
-                            ra_deg=ra,
-                            dec_deg=dec,
-                            aperture_radius_arcsec=self.aperture_radius_arcsec,
-                        )
-                        metrics["status"] = str(FetchStatus.OK)
-                        metrics["publisher_id"] = pub_id
-                        return (
-                            "vlass",
-                            metrics,
-                            {art_name: path},
-                            warns,
-                            False,
-                            False,
-                            True,
-                            disc.query_sha256,
-                        )
-                    return (
-                        "vlass",
-                        {"status": str(cut.status), "publisher_id": pub_id},
-                        {},
-                        warns,
-                        False,
-                        False,
-                        False,
-                        disc.query_sha256,
-                    )
-                return (
-                    "vlass",
-                    {"status": str(FetchStatus.EMPTY_VERIFIED)},
-                    {},
-                    warns,
-                    False,
-                    False,
-                    False,
-                    disc.query_sha256,
-                )
-            return (
-                "vlass",
-                {"status": str(disc.status)},
-                {},
-                warns,
-                False,
-                False,
-                False,
-                disc.query_sha256,
-            )
-
-        async def _run_racs() -> tuple[
-            str, dict[str, Any], dict[str, str], list[str], bool, bool, bool, str
-        ]:
-            disc = await self._query_tap_votable(
-                client,
-                "racs_casda_sia",
-                "casda.csiro.au",
-                CASDA_TAP_ENDPOINT,
-                build_racs_discovery_adql(ra, dec, radius_arcsec=self.radius_arcsec),
-                candidate_id=cid,
-            )
-            warns = list(disc.warnings)
-            if disc.status == FetchStatus.TRUNCATED_ABORT:
-                return (
-                    "racs",
-                    {"status": str(disc.status)},
-                    {},
-                    warns,
-                    True,
-                    False,
-                    False,
-                    disc.query_sha256,
-                )
-            if disc.status == FetchStatus.TIMEOUT_UNVERIFIED:
-                return (
-                    "racs",
-                    {"status": str(disc.status)},
-                    {},
-                    warns,
-                    False,
-                    True,
-                    False,
-                    disc.query_sha256,
-                )
-            if disc.status == FetchStatus.OK and disc.records:
-                pub_did = str(disc.records[0].get("obs_publisher_did") or "").strip()
-                access_url = str(disc.records[0].get("access_url") or "").strip()
-                cutout_url = (
-                    build_casda_soda_url(
-                        pub_did, ra_deg=ra, dec_deg=dec, radius_arcsec=self.radius_arcsec
-                    )
-                    if pub_did
-                    else access_url
-                )
-                if cutout_url:
-                    art_name = f"{cid}_racs.fits"
-                    cut = await client.fetch_cutout(
-                        "racs_cutout",
-                        "casda.csiro.au",
-                        cutout_url,
-                        candidate_id=cid,
-                        artifact_name=art_name,
-                    )
-                    warns.extend(cut.warnings)
-                    if cut.status == FetchStatus.TIMEOUT_UNVERIFIED:
-                        return (
-                            "racs",
-                            {"status": str(cut.status)},
-                            {},
-                            warns,
-                            False,
-                            True,
-                            False,
-                            disc.query_sha256,
-                        )
-                    if cut.status == FetchStatus.OK and art_name in cut.artifacts:
-                        path = cut.artifacts[art_name]
-                        metrics = measure_radio_cutout_snr(
-                            path,
-                            ra_deg=ra,
-                            dec_deg=dec,
-                            aperture_radius_arcsec=self.aperture_radius_arcsec,
-                        )
-                        metrics["status"] = str(FetchStatus.OK)
-                        metrics["obs_publisher_did"] = pub_did
-                        return (
-                            "racs",
-                            metrics,
-                            {art_name: path},
-                            warns,
-                            False,
-                            False,
-                            True,
-                            disc.query_sha256,
-                        )
-                    return (
-                        "racs",
-                        {"status": str(cut.status)},
-                        {},
-                        warns,
-                        False,
-                        False,
-                        False,
-                        disc.query_sha256,
-                    )
-                return (
-                    "racs",
-                    {"status": str(FetchStatus.EMPTY_VERIFIED)},
-                    {},
-                    warns,
-                    False,
-                    False,
-                    False,
-                    disc.query_sha256,
-                )
-            return (
-                "racs",
-                {"status": str(disc.status)},
-                {},
-                warns,
-                False,
-                False,
-                False,
-                disc.query_sha256,
-            )
-
-        async def _run_lotss() -> tuple[
-            str, dict[str, Any], dict[str, str], list[str], bool, bool, bool, str
-        ]:
-            lotss_url = build_lotss_cutout_url(ra, dec, radius_arcsec=self.radius_arcsec)
-            art_name = f"{cid}_lotss.fits"
-            cut = await client.fetch_cutout(
-                "lotss_cutout",
-                "lofar-surveys.org",
-                lotss_url,
-                candidate_id=cid,
-                artifact_name=art_name,
-            )
-            warns = list(cut.warnings)
-            if cut.status == FetchStatus.TIMEOUT_UNVERIFIED:
-                return (
-                    "lotss",
-                    {"status": str(cut.status)},
-                    {},
-                    warns,
-                    False,
-                    True,
-                    False,
-                    cut.query_sha256,
-                )
-            if cut.status == FetchStatus.OK and art_name in cut.artifacts:
-                path = cut.artifacts[art_name]
-                metrics = measure_radio_cutout_snr(
-                    path,
-                    ra_deg=ra,
-                    dec_deg=dec,
-                    aperture_radius_arcsec=self.aperture_radius_arcsec,
-                )
-                metrics["status"] = str(FetchStatus.OK)
-                return (
-                    "lotss",
-                    metrics,
-                    {art_name: path},
-                    warns,
-                    False,
-                    False,
-                    True,
-                    cut.query_sha256,
-                )
-            return (
-                "lotss",
-                {"status": str(cut.status)},
-                {},
-                warns,
-                False,
-                False,
-                False,
-                cut.query_sha256,
-            )
-
         tasks: list[Any] = []
         surveys_attempted: list[str] = []
         if self.router.covers("vlass", ra, dec):
             surveys_attempted.append("vlass")
-            tasks.append(_run_vlass())
+            tasks.append(self._run_vlass(client, cid=cid, ra=ra, dec=dec))
         if self.router.covers("racs", ra, dec):
             surveys_attempted.append("racs")
-            tasks.append(_run_racs())
+            tasks.append(self._run_racs(client, cid=cid, ra=ra, dec=dec))
         if self.router.covers("lotss", ra, dec):
             surveys_attempted.append("lotss")
-            tasks.append(_run_lotss())
+            tasks.append(self._run_lotss(client, cid=cid, ra=ra, dec=dec))
 
         artifacts: dict[str, str] = {}
         warnings: list[str] = []
@@ -630,18 +574,18 @@ class RadioCutoutSurveyPlugin:
         saw_timeout = False
 
         if tasks:
-            sub_results = await asyncio.gather(*tasks)
-            for name, info, arts, warns, trunc, to, ok, sha in sub_results:
-                per_survey[name] = info
-                warnings.extend(warns)
-                query_sha = query_sha or sha
-                if trunc:
+            outcomes: list[_RadioSurveyOutcome] = await asyncio.gather(*tasks)
+            for out in outcomes:
+                per_survey[out.name] = out.info
+                warnings.extend(out.warnings)
+                query_sha = query_sha or out.query_sha256
+                if out.truncated:
                     saw_truncated = True
-                if to:
+                if out.timed_out:
                     saw_timeout = True
-                if ok:
-                    surveys_succeeded.append(name)
-                    for art_k, art_v in arts.items():
+                if out.succeeded:
+                    surveys_succeeded.append(out.name)
+                    for art_k, art_v in out.artifacts.items():
                         artifacts[art_k] = art_v
                         artifacts.setdefault("radio_fits", art_v)
 

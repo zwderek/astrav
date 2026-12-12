@@ -52,6 +52,7 @@ def _make_store_and_ledger(
     art = LocalArtifactStore(tmp_path / "runs")
     store = SqliteStateStore(tmp_path / "runs" / "astrav.db", run_id=run_id, artifact_store=art)
     store.initialize()
+    store.connection.execute("PRAGMA synchronous = OFF")
     ledger = CostLedger(store.connection, daily_budget_usd=daily_budget_usd)
     return store, ledger
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from astrav.surveys.client import SurveyClient
 from astrav.surveys.http_archive import load_env_secret
 from astrav.surveys.moc_router import MocSurveyRouter
 
-EROSITA_DR2_TAP_ENDPOINT = "https://erosita.mpe.mpg.de/dr2/erodat/tap/sync"
+EROSITA_DR2_SCS_ENDPOINT = "https://erosita.mpe.mpg.de/erodat/catalogue/SCS"
 XMM_5DR15_TAP_ENDPOINT = "https://nxsa.esac.esa.int/tap-server/tap/sync"
 SDSS5_VALIS_CONE_ENDPOINT = "https://api.sdss.org/valis/query/cone"
 SIMBAD_TAP_ENDPOINT = "https://simbad.cds.unistra.fr/simbad/sim-tap/sync"
@@ -23,6 +24,7 @@ VSX_VIZIER_TAP_ENDPOINT = "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync"
 SKYBOT_CONE_ENDPOINT = "https://ssp.imcce.fr/webservices/skybot/api/conesearch.php"
 NASA_ADS_SEARCH_ENDPOINT = "https://api.adsabs.harvard.edu/v1/search/query"
 VETTING_TIMEOUT_S = 45.0
+CORE_VETTING_ARCHIVES: tuple[str, ...] = ("simbad", "skybot", "ads")
 
 
 def _jyear_to_skybot_iso(epoch_jyear: float) -> str:
@@ -30,15 +32,50 @@ def _jyear_to_skybot_iso(epoch_jyear: float) -> str:
     return str(Time(epoch_jyear, format="jyear", scale="utc").isot).split(".")[0]
 
 
-def build_erosita_dr2_adql(ra_deg: float, dec_deg: float, *, radius_arcsec: float = 15.0) -> str:
-    """Build MPE eROSITA-DE DR2 X-ray cone ADQL query (180 < l < 360)."""
+def _finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def filter_skybot_by_radius(
+    matches: list[dict[str, Any]],
+    *,
+    max_radius_arcsec: float,
+) -> list[dict[str, Any]]:
+    """Keep only SkyBoT rows whose reported separation lies within ``max_radius_arcsec``."""
+    filtered: list[dict[str, Any]] = []
+    for row in matches:
+        dist: float | None = None
+        for key in ("d (arcsec)", "d", "distance", "sep_arcsec", "dist"):
+            val = _finite_float(row.get(key))
+            if val is not None:
+                dist = val
+                break
+        if dist is None or dist <= max_radius_arcsec:
+            filtered.append(row)
+    return filtered
+
+
+def build_erosita_dr2_scs_params(
+    ra_deg: float,
+    dec_deg: float,
+    *,
+    radius_arcsec: float = 15.0,
+) -> dict[str, str]:
+    """Build MPE eRODat DR2_Main Simple Cone Search parameters (180 < l < 360)."""
     radius_deg = radius_arcsec / 3600.0
-    return (
-        "SELECT iauname, ra, dec, det_like_0, ml_flux_1, ml_flux_err_1, ext, ext_like "
-        "FROM dr2_main_v1_1 "
-        "WHERE CONTAINS(POINT('ICRS', ra, dec), "
-        f"CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, {radius_deg:.6f})) = 1"
-    )
+    return {
+        "CAT": "DR2_Main",
+        "RA": f"{ra_deg:.6f}",
+        "DEC": f"{dec_deg:.6f}",
+        "SR": f"{radius_deg:.6f}",
+        "VERB": "2",
+    }
 
 
 def build_xmm_5dr15_adql(ra_deg: float, dec_deg: float, *, radius_arcsec: float = 15.0) -> str:
@@ -67,7 +104,7 @@ def build_vsx_adql(ra_deg: float, dec_deg: float, *, radius_arcsec: float = 10.0
     """Build AAVSO VSX variable star catalog cone ADQL query via VizieR TAP."""
     radius_deg = radius_arcsec / 3600.0
     return (
-        "SELECT OID, Name, Type, Period, max, min, RAJ2000, DEJ2000 "
+        'SELECT OID, Name, Type, Period, "max", "min", RAJ2000, DEJ2000 '
         'FROM "B/vsx/vsx" '
         "WHERE CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), "
         f"CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, {radius_deg:.6f})) = 1"
@@ -107,7 +144,7 @@ def _extract_list_rows(payload: SurveyPayload, *keys: str) -> list[dict[str, Any
             if isinstance(docs, list):
                 return [dict(item) if isinstance(item, dict) else {"value": item} for item in docs]
     if len(payload.records) > 1 or any(
-        k in first for k in ("sdss_id", "catalogid", "bibcode", "Name", "name", "num")
+        k in first for k in ("sdss_id", "catalogid", "bibcode", "Name", "name", "num", "Num")
     ):
         return [dict(r) for r in payload.records]
     return []
@@ -120,7 +157,11 @@ def _aggregate_vetting_status(
     vals = list(sub_statuses.values())
     if any(s == FetchStatus.TRUNCATED_ABORT for s in vals):
         return FetchStatus.TRUNCATED_ABORT
-    if any(s == FetchStatus.TIMEOUT_UNVERIFIED for s in vals):
+    if vals and all(s == FetchStatus.TIMEOUT_UNVERIFIED for s in vals):
+        return FetchStatus.TIMEOUT_UNVERIFIED
+    if any(
+        sub_statuses.get(core) == FetchStatus.TIMEOUT_UNVERIFIED for core in CORE_VETTING_ARCHIVES
+    ):
         return FetchStatus.TIMEOUT_UNVERIFIED
     if total_matches > 0 or any(s == FetchStatus.OK for s in vals):
         return FetchStatus.OK
@@ -185,6 +226,34 @@ class VettingSurveyPlugin:
             maxrec=self.maxrec,
         )
 
+    async def _query_scs_with_timeout(
+        self,
+        client: SurveyClientProtocol,
+        survey_name: str,
+        host: str,
+        endpoint: str,
+        params: dict[str, Any],
+        *,
+        candidate_id: str,
+        timeout_s: float | None = None,
+    ) -> SurveyPayload:
+        if isinstance(client, SurveyClient):
+            return await client.query_scs(
+                survey_name,
+                host,
+                endpoint,
+                params,
+                candidate_id=candidate_id,
+                maxrec=self.maxrec,
+                timeout_s=timeout_s,
+            )
+        return SurveyPayload(
+            survey_name=survey_name,
+            candidate_id=candidate_id,
+            status=FetchStatus.TIMEOUT_UNVERIFIED,
+            warnings=[f"{survey_name}:scs_client_unavailable"],
+        )
+
     async def _fetch_json_with_timeout(
         self,
         client: SurveyClientProtocol,
@@ -234,12 +303,12 @@ class VettingSurveyPlugin:
         async def _run_erosita() -> SurveyPayload | None:
             if not erosita_covered:
                 return None
-            return await self._query_tap_with_timeout(
+            return await self._query_scs_with_timeout(
                 client,
                 "erosita_de_dr2",
                 "erosita.mpe.mpg.de",
-                EROSITA_DR2_TAP_ENDPOINT,
-                build_erosita_dr2_adql(ra, dec, radius_arcsec=self.xray_radius_arcsec),
+                EROSITA_DR2_SCS_ENDPOINT,
+                build_erosita_dr2_scs_params(ra, dec, radius_arcsec=self.xray_radius_arcsec),
                 candidate_id=cid,
                 timeout_s=min(self.vetting_timeout_s, 25.0),
             )
@@ -295,7 +364,7 @@ class VettingSurveyPlugin:
                     "ra": f"{ra:.6f}",
                     "dec": f"{dec:.6f}",
                     "radius": f"{self.catalog_radius_arcsec / 3600.0:.6f}",
-                    "release": "dr20",
+                    "release": "DR20",
                 },
                 timeout_s=min(self.vetting_timeout_s, 25.0),
             ),
@@ -319,7 +388,7 @@ class VettingSurveyPlugin:
                     "-ep": _jyear_to_skybot_iso(candidate.epoch_jyear),
                     "-ra": f"{ra:.6f}",
                     "-dec": f"{dec:.6f}",
-                    "-sr": f"{self.skybot_radius_arcsec / 3600.0:.6f}",
+                    "-rs": f"{self.skybot_radius_arcsec:.2f}",
                     "-mime": "json",
                     "-output": "basic",
                 },
@@ -376,14 +445,19 @@ class VettingSurveyPlugin:
         warnings.extend(vsx_payload.warnings)
         vsx_matches = list(vsx_payload.records)
 
-        # 6. SkyBoT.
-        skybot_matches = _extract_list_rows(skybot_payload, "data", "objects", "results")
+        # 6. SkyBoT (explicitly distance-filtered to skybot_radius_arcsec).
+        raw_skybot = _extract_list_rows(skybot_payload, "data", "objects", "results")
         skybot_status = skybot_payload.status
-        if len(skybot_matches) >= self.maxrec:
+        if len(raw_skybot) >= self.maxrec:
             skybot_status = FetchStatus.TRUNCATED_ABORT
-            warnings.append(f"skybot_truncated:row_count={len(skybot_matches)}")
-        elif skybot_status == FetchStatus.OK and not skybot_matches:
-            skybot_status = FetchStatus.EMPTY_VERIFIED
+            warnings.append(f"skybot_truncated:row_count={len(raw_skybot)}")
+            skybot_matches = []
+        else:
+            skybot_matches = filter_skybot_by_radius(
+                raw_skybot, max_radius_arcsec=self.skybot_radius_arcsec
+            )
+            if skybot_status == FetchStatus.OK and not skybot_matches:
+                skybot_status = FetchStatus.EMPTY_VERIFIED
         sub_statuses["skybot"] = skybot_status
         warnings.extend(skybot_payload.warnings)
 
@@ -443,6 +517,11 @@ class VettingSurveyPlugin:
                         "abstract": str(doc.get("abstract") or ""),
                     }
                 )
+
+        # Record explicit per-archive warning for every unverified sub-archive.
+        for arch_name, arch_status in sub_statuses.items():
+            if arch_status == FetchStatus.TIMEOUT_UNVERIFIED:
+                warnings.append(f"vetting_sub_archive_unverified:{arch_name}")
 
         total_matches = (
             len(erosita_matches)

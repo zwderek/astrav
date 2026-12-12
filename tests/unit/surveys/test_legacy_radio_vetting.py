@@ -33,7 +33,7 @@ from astrav.surveys.builtin.radio import (
     measure_radio_cutout_snr,
 )
 from astrav.surveys.builtin.vetting import (
-    EROSITA_DR2_TAP_ENDPOINT,
+    EROSITA_DR2_SCS_ENDPOINT,
     NASA_ADS_SEARCH_ENDPOINT,
     SDSS5_VALIS_CONE_ENDPOINT,
     SIMBAD_TAP_ENDPOINT,
@@ -41,6 +41,7 @@ from astrav.surveys.builtin.vetting import (
     VSX_VIZIER_TAP_ENDPOINT,
     XMM_5DR15_TAP_ENDPOINT,
     VettingSurveyPlugin,
+    build_vsx_adql,
 )
 from astrav.surveys.client import SurveyClient
 from astrav.surveys.http_archive import HttpxArchiveClient
@@ -255,14 +256,20 @@ async def test_vetting_plugin_all_archives_and_timeout_preservation(tmp_path: Pa
     plugin = VettingSurveyPlugin(moc_dir=tmp_path, env_path=env_file, maxrec=50)
     assert plugin.name == "vetting"
 
+    assert '"max"' in build_vsx_adql(10.0, 20.0)
+    assert '"min"' in build_vsx_adql(10.0, 20.0)
+
+    ero_xml = (
+        '<VOTABLE><RESOURCE type="results"><INFO name="QUERY_STATUS" value="OK"/>'
+        '<TABLE><FIELD name="iauname"/><DATA><TABLEDATA>'
+        "<TR><TD>1eRASS J123</TD></TR></TABLEDATA></DATA></TABLE></RESOURCE></VOTABLE>"
+    )
     with respx.mock(assert_all_called=True) as router:
-        router.post(EROSITA_DR2_TAP_ENDPOINT).mock(
-            return_value=httpx.Response(200, json={"rows": [{"iauname": "1eRASS J123"}]})
+        ero_route = router.get(EROSITA_DR2_SCS_ENDPOINT).mock(
+            return_value=httpx.Response(200, text=ero_xml, headers={"content-type": "text/xml"})
         )
-        router.post(XMM_5DR15_TAP_ENDPOINT).mock(
-            return_value=httpx.Response(200, json={"rows": []})
-        )
-        router.get(SDSS5_VALIS_CONE_ENDPOINT).mock(
+        router.post(XMM_5DR15_TAP_ENDPOINT).mock(side_effect=httpx.ReadTimeout("xsa downtime"))
+        valis_route = router.get(SDSS5_VALIS_CONE_ENDPOINT).mock(
             return_value=httpx.Response(200, json={"results": [{"sdss_id": 999}]})
         )
         router.post(SIMBAD_TAP_ENDPOINT).mock(
@@ -273,7 +280,12 @@ async def test_vetting_plugin_all_archives_and_timeout_preservation(tmp_path: Pa
         router.post(VSX_VIZIER_TAP_ENDPOINT).mock(
             return_value=httpx.Response(200, json={"rows": [{"Name": "V* ABC", "Type": "EA"}]})
         )
-        skybot_route = router.get(SKYBOT_CONE_ENDPOINT).mock(return_value=httpx.Response(204))
+        # Return one far asteroid (442 arcsec > 30 arcsec) that must be filtered out.
+        skybot_route = router.get(SKYBOT_CONE_ENDPOINT).mock(
+            return_value=httpx.Response(
+                200, json=[{"Num": 879639, "Name": "2014 ER24", "d (arcsec)": 442.314}]
+            )
+        )
         ads_route = router.get(NASA_ADS_SEARCH_ENDPOINT).mock(
             return_value=httpx.Response(
                 200,
@@ -297,23 +309,29 @@ async def test_vetting_plugin_all_archives_and_timeout_preservation(tmp_path: Pa
             client = SurveyClient(
                 archive_client=HttpxArchiveClient(http),
                 cache_dir=tmp_path / "cache",
+                max_retries=0,
             )
             payload = await plugin.fetch(cand, client)
 
+    # Optional 5XMM outage keeps healthy top-level OK with explicit per-archive warning.
     assert payload.status == FetchStatus.OK
+    assert "vetting_sub_archive_unverified:5xmm_dr15" in payload.warnings
+    assert ero_route.calls[0].request.url.params["CAT"] == "DR2_Main"
+    assert valis_route.calls[0].request.url.params["release"] == "DR20"
+    assert skybot_route.calls[0].request.url.params["-rs"] == "30.00"
+    assert skybot_route.calls[0].request.url.params["-ep"] == "2016-01-01T12:00:00"
     rec = payload.records[0]
     assert rec["xray_detected"] is True
+    assert rec["sub_statuses"]["5xmm_dr15"] == "TIMEOUT_UNVERIFIED"
     assert rec["simbad_main_id"] == "HD 12345"
     assert rec["is_vsx_variable"] is True
     assert rec["skybot_solar_system_hit"] is False
     assert rec["sub_statuses"]["skybot"] == "EMPTY_VERIFIED"
-    assert skybot_route.calls[0].request.url.params["-ep"] == "2016-01-01T12:00:00"
     assert rec["ads_bibcodes"] == ["2024AJ....168..109C"]
-    # Verify ADS Bearer header was sent and secret never leaked into serialized payload.
     assert ads_route.calls[0].request.headers["Authorization"] == "Bearer secret_ads_token_for_test"
     assert "secret_ads_token_for_test" not in payload.to_strict_json()
 
-    # Now verify SkyBoT 45s timeout keeps top-level and sub-status TIMEOUT_UNVERIFIED.
+    # Core archive (SkyBoT) timeout keeps top-level and sub-status TIMEOUT_UNVERIFIED.
     cand_timeout = CandidateRecord(
         candidate_id="VET_TIMEOUT",
         ra_deg=float(west_pt.ra.deg) + 1.0,
@@ -321,8 +339,8 @@ async def test_vetting_plugin_all_archives_and_timeout_preservation(tmp_path: Pa
         gaia_source_id=12345,
     )
     with respx.mock(assert_all_called=True) as router:
-        router.post(EROSITA_DR2_TAP_ENDPOINT).mock(
-            return_value=httpx.Response(200, json={"rows": []})
+        router.get(EROSITA_DR2_SCS_ENDPOINT).mock(
+            return_value=httpx.Response(200, text="<VOTABLE><RESOURCE/></VOTABLE>")
         )
         router.post(XMM_5DR15_TAP_ENDPOINT).mock(
             return_value=httpx.Response(200, json={"rows": []})

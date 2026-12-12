@@ -12,12 +12,6 @@ from astropy.coordinates import Latitude, Longitude, SkyCoord
 from mocpy import MOC
 
 EUCLID_DR1_MOC_FILENAME = "euclid_dr1_foundation.moc.fits"
-EUCLID_DR1_WIDE_MOC_URL = (
-    "https://nasa-irsa-euclid-dr1.s3.amazonaws.com/dr1/MOC/euclid_dr1_wide.moc.moc.fits"
-)
-EUCLID_DR1_DEEP_MOC_URL = (
-    "https://nasa-irsa-euclid-dr1.s3.amazonaws.com/dr1/MOC/euclid_dr1_deep.moc.moc.fits"
-)
 
 SkyMaskPredicate = Callable[[float, float, float, float], bool]
 
@@ -158,7 +152,7 @@ class MocSurveyRouter:
         *,
         moc_dir: str | Path = "./data/mocs",
     ) -> MocSurveyRouter:
-        """Build a router pre-populated with all 11 Milestone M2 survey coverage masks."""
+        """Build a router pre-populated with all 11 default survey coverage masks."""
         router = cls()
         router.register_default_surveys(moc_dir=moc_dir)
         return router

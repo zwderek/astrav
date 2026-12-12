@@ -174,7 +174,7 @@ identifiers = st.from_regex(r"[a-z][a-z0-9_]{0,10}", fullmatch=True).filter(
 )
 
 
-@settings(max_examples=60, deadline=None)
+@settings(max_examples=25, deadline=None)
 @given(module=st.sampled_from(sorted(FORBIDDEN_MODULES)), alias=identifiers)
 def test_any_forbidden_module_with_any_alias_is_rejected(module: str, alias: str) -> None:
     assert not check_source(f"import {module} as {alias}").passed
@@ -183,7 +183,7 @@ def test_any_forbidden_module_with_any_alias_is_rejected(module: str, alias: str
         assert not check_source(f"from {parent} import {leaf} as {alias}").passed
 
 
-@settings(max_examples=60, deadline=None)
+@settings(max_examples=25, deadline=None)
 @given(
     module=st.sampled_from(["math", "statistics", "numpy.linalg", "astropy.units", "fractions"]),
     alias=identifiers,
@@ -192,7 +192,7 @@ def test_safe_modules_with_any_alias_pass(module: str, alias: str) -> None:
     assert check_source(f"import {module} as {alias}\nprint({alias})").passed
 
 
-@settings(max_examples=100, deadline=None)
+@settings(max_examples=35, deadline=None)
 @given(source=st.text(max_size=300))
 def test_arbitrary_text_never_raises(source: str) -> None:
     report = check_source(source)

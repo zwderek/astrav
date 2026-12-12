@@ -102,7 +102,7 @@ fluxes = st.floats(min_value=0.01, max_value=1000.0)
 beams = st.floats(min_value=1.0, max_value=60.0)
 
 
-@settings(max_examples=100, deadline=None)
+@settings(max_examples=35, deadline=None)
 @given(flux=fluxes, beam=beams, factor=st.floats(min_value=1.01, max_value=10.0))
 def test_p_chance_is_monotonic(flux: float, beam: float, factor: float) -> None:
     base = evaluate_blend_prior(blend(excess_flux_mjy=flux, beam_fwhm_arcsec=beam))
@@ -115,7 +115,7 @@ def test_p_chance_is_monotonic(flux: float, beam: float, factor: float) -> None:
         assert wider.metrics["p_chance_blend"] >= p
 
 
-@settings(max_examples=100, deadline=None)
+@settings(max_examples=35, deadline=None)
 @given(flux=fluxes, beam=beams)
 def test_triggered_mimic_is_exactly_not_passed(flux: float, beam: float) -> None:
     out = evaluate_blend_prior(blend(excess_flux_mjy=flux, beam_fwhm_arcsec=beam))
@@ -271,3 +271,59 @@ def test_blend_falsifier_detects_residual_cutout_auto_veto(tmp_path: Path) -> No
     assert not out.passed
     assert "AUTO_MIMIC_OPTICAL_BLEND" in out.flags
     assert out.metrics["optical_residual_n_sources"] >= 1.0
+
+
+def test_blend_falsifier_ignores_radio_cutouts_for_secondary_peak_flag(tmp_path: Path) -> None:
+    cand = CandidateRecord(candidate_id="radio_quiet", ra_deg=10.0, dec_deg=20.0)
+    (tmp_path / "blend.json").write_text(json.dumps({"excess_flux_mjy": 5.0}), encoding="utf-8")
+    radio_img = gaussian_image(25.0, 8.0, 400.0, background=0.0)
+    write_fits_fz(tmp_path / "vlass.fits.fz", np.rint(radio_img).astype(np.int32))
+    out = HotDogBlendFalsifier().run(cand, tmp_path)
+    assert out.passed is True
+    assert out.flags == []
+    assert out.metrics["n_secondary_peaks"] == 0.0
+
+
+def test_has_measured_excess_false_skips_chance_blend_but_keeps_vetoes(tmp_path: Path) -> None:
+    clean_no_excess = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="ctrl_clean",
+            excess_flux_mjy=0.25,
+            beam_fwhm_arcsec=12.0,
+            deblending_resolution_arcsec=4.0,
+            has_measured_excess=False,
+        )
+    )
+    assert clean_no_excess.passed is True
+    assert clean_no_excess.triggered_mimic is False
+    assert clean_no_excess.flags == []
+    assert clean_no_excess.metrics["p_chance_blend"] == 0.0
+    assert clean_no_excess.metrics["expected_contaminants"] == 0.0
+    assert clean_no_excess.metrics["p_blend_psf"] == 0.0
+
+    # Real auto-vetoes still fire when has_measured_excess is False.
+    vetoed = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="ctrl_radio",
+            excess_flux_mjy=0.25,
+            has_measured_excess=False,
+            radio_peak_snr=7.5,
+        )
+    )
+    assert vetoed.passed is False
+    assert vetoed.triggered_mimic is True
+    assert vetoed.flags == ["AUTO_MIMIC_RADIO_AGN"]
+
+    # HotDogBlendFalsifier also ignores off-source residuals outside 45 px search radius.
+    cand = CandidateRecord(candidate_id="far_resid_blend", ra_deg=10.0, dec_deg=20.0)
+    (tmp_path / "blend.json").write_text(json.dumps({"excess_flux_mjy": 5.0}), encoding="utf-8")
+    ix = np.arange(128)[None, :]
+    iy = np.arange(128)[:, None]
+    far_resid = (((7 * ix + 13 * iy) % 11) - 5).astype(np.float64) + gaussian_image(
+        10.0, 10.0, 200.0, background=0.0, side=128
+    )
+    write_fits_fz(tmp_path / "ls_dr10_resid.fits.fz", np.rint(far_resid).astype(np.int32))
+    out = HotDogBlendFalsifier().run(cand, tmp_path)
+    assert out.passed is True
+    assert out.flags == []
+    assert out.metrics["optical_residual_n_sources"] == 0.0

@@ -357,10 +357,30 @@ class HttpxArchiveClient:
         """Execute an IRSA Gator cone query returning VOTable XML with MAXREC guard."""
         req_params = dict(params)
         req_params.setdefault("outfmt", "3")
+        return await self.query_scs(
+            endpoint,
+            req_params,
+            maxrec=maxrec,
+            timeout_s=timeout_s,
+            headers=headers,
+            cookies=cookies,
+        )
+
+    async def query_scs(
+        self,
+        endpoint: str,
+        params: dict[str, Any],
+        *,
+        maxrec: int,
+        timeout_s: float = 45.0,
+        headers: dict[str, str] | None = None,
+        cookies: dict[str, str] | None = None,
+    ) -> tuple[FetchStatus, list[dict[str, Any]]]:
+        """Execute a Simple Cone Search / tabular GET returning VOTable/JSON with MAXREC guard."""
         resp = await self._request(
             "GET",
             endpoint,
-            params=req_params,
+            params=params,
             headers=headers,
             cookies=cookies,
             timeout_s=timeout_s,

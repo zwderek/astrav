@@ -151,7 +151,7 @@ def build_runtime(
             if initialize_store:
                 slurm_store.initialize()
             state_store = slurm_store
-            lease = InProcessRateLimitLease()
+            lease = _build_local_rate_lease(settings)
             cost_ledger = InMemoryCostLedger(daily_budget_usd=settings.agents.daily_budget_usd)
 
     survey_client = build_survey_client(settings, rate_limit_lease=lease)

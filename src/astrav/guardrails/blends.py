@@ -24,10 +24,12 @@ from astrav.core.schemas import CandidateRecord, FalsifierOutput
 from astrav.core.tools import ToolSpec
 from astrav.guardrails import BLEND_FILE
 from astrav.guardrails.cutouts import (
+    DEFAULT_RESIDUAL_SEARCH_RADIUS_PX,
     band_name,
     compute_cutout_metrics,
     detect_off_source_residuals,
     find_cutouts,
+    is_radio_band,
     load_cutout,
 )
 
@@ -55,15 +57,16 @@ class BlendInput(BaseModel):
     n_secondary_peaks: int = Field(default=0, ge=0)
     p_chance_threshold: float = Field(default=0.01, gt=0.0, lt=1.0)
     offset_sigma_threshold: float = Field(default=3.0, gt=0.0)
+    has_measured_excess: bool = Field(default=True)
 
-    # Optional M2 sub-arcsec Hot DOG PSF blend prior inputs.
+    # Optional sub-arcsec Hot DOG PSF blend prior inputs.
     deblending_resolution_arcsec: float | None = Field(default=None, gt=0.0, le=60.0)
     hotdog_n_ref_per_deg2: float = Field(default=DEFAULT_HOTDOG_N_REF_PER_DEG2, gt=0.0, le=1.0e8)
     hotdog_s_ref_mjy: float = Field(default=DEFAULT_HOTDOG_S_REF_MJY, ge=1.0e-6, le=1.0e7)
     hotdog_count_slope: float = Field(default=DEFAULT_HOTDOG_COUNT_SLOPE, gt=0.0, le=5.0)
     psf_blend_ceiling_threshold: float = Field(default=0.01, gt=0.0, lt=1.0)
 
-    # Optional M2 WISE artifact auto-veto inputs.
+    # Optional WISE artifact auto-veto inputs.
     wise_cc_flags: str | None = Field(default=None, min_length=4, max_length=4)
     wise_ext_flg: int | None = Field(default=None, ge=0, le=5)
     wise_moon_lev: str | None = Field(default=None, min_length=4, max_length=4)
@@ -71,7 +74,7 @@ class BlendInput(BaseModel):
     wise_cirrus_var_threshold: float = Field(default=5.0, gt=0.0)
     wise_artifact_detected: bool | None = None
 
-    # Optional M2 optical/Gaia/residual blend auto-veto inputs.
+    # Optional optical/Gaia/residual blend auto-veto inputs.
     optical_residual_n_sources: int | None = Field(default=None, ge=0)
     optical_residual_peak_snr: float | None = Field(default=None, ge=0.0)
     optical_residual_snr_threshold: float = Field(default=5.0, gt=0.0)
@@ -82,7 +85,7 @@ class BlendInput(BaseModel):
     gaia_neighbor_10arcsec_flux_ratio: float | None = Field(default=None, ge=0.0)
     optical_blend_detected: bool | None = None
 
-    # Optional M2 radio AGN auto-veto inputs.
+    # Optional radio AGN auto-veto inputs.
     radio_peak_snr: float | None = Field(default=None, ge=0.0)
     radio_snr_threshold: float = Field(default=5.0, gt=0.0)
     radio_flux_mjy: float | None = Field(default=None, ge=0.0)
@@ -184,11 +187,15 @@ def _triggers_radio_agn(inp: BlendInput) -> bool:
 
 def evaluate_blend_prior(inp: BlendInput) -> FalsifierOutput:
     """Evaluate the blend prior, PSF blend ceiling, and auto-veto rules."""
-    mu = expected_contaminants(inp)
-    p_chance = -math.expm1(-mu)
+    if inp.has_measured_excess:
+        mu = expected_contaminants(inp)
+        p_chance = -math.expm1(-mu)
+    else:
+        mu = 0.0
+        p_chance = 0.0
     offset_sigma = inp.centroid_offset_arcsec / inp.astrometric_sigma_arcsec
     flags: list[str] = []
-    if p_chance >= inp.p_chance_threshold:
+    if inp.has_measured_excess and p_chance >= inp.p_chance_threshold:
         flags.append("CHANCE_BLEND_PROBABLE")
     if offset_sigma >= inp.offset_sigma_threshold:
         flags.append("CENTROID_OFFSET")
@@ -208,17 +215,20 @@ def evaluate_blend_prior(inp: BlendInput) -> FalsifierOutput:
     }
 
     if inp.deblending_resolution_arcsec is not None:
-        p_blend_psf = hotdog_psf_blend_probability(
-            inp.excess_flux_mjy,
-            inp.deblending_resolution_arcsec,
-            n_ref_per_deg2=inp.hotdog_n_ref_per_deg2,
-            s_ref_mjy=inp.hotdog_s_ref_mjy,
-            count_slope=inp.hotdog_count_slope,
-        )
+        if inp.has_measured_excess:
+            p_blend_psf = hotdog_psf_blend_probability(
+                inp.excess_flux_mjy,
+                inp.deblending_resolution_arcsec,
+                n_ref_per_deg2=inp.hotdog_n_ref_per_deg2,
+                s_ref_mjy=inp.hotdog_s_ref_mjy,
+                count_slope=inp.hotdog_count_slope,
+            )
+            if p_blend_psf >= inp.psf_blend_ceiling_threshold:
+                flags.append("PSF_BACKGROUND_BLEND_CEILING")
+        else:
+            p_blend_psf = 0.0
         metrics["deblending_resolution_arcsec"] = inp.deblending_resolution_arcsec
         metrics["p_blend_psf"] = p_blend_psf
-        if p_blend_psf >= inp.psf_blend_ceiling_threshold:
-            flags.append("PSF_BACKGROUND_BLEND_CEILING")
 
     if _triggers_wise_artifact(inp):
         flags.append("AUTO_MIMIC_WISE_ARTIFACT")
@@ -294,7 +304,11 @@ class HotDogBlendFalsifier:
         raw["candidate_id"] = candidate.candidate_id
         artifacts = [BLEND_FILE]
         cutouts = find_cutouts(artifact_dir)
-        non_resid_cutouts = [p for p in cutouts if "resid" not in band_name(p).lower()]
+        non_resid_cutouts = [
+            p
+            for p in cutouts
+            if "resid" not in band_name(p).lower() and not is_radio_band(band_name(p))
+        ]
         resid_cutouts = [p for p in cutouts if "resid" in band_name(p).lower()]
 
         if "n_secondary_peaks" not in raw:
@@ -312,7 +326,12 @@ class HotDogBlendFalsifier:
             and "optical_residual_n_sources" not in raw
             and "optical_residual_peak_snr" not in raw
         ):
-            res_results = [detect_off_source_residuals(load_cutout(p)) for p in resid_cutouts]
+            res_results = [
+                detect_off_source_residuals(
+                    load_cutout(p), search_radius_px=DEFAULT_RESIDUAL_SEARCH_RADIUS_PX
+                )
+                for p in resid_cutouts
+            ]
             raw["optical_residual_n_sources"] = sum(r.n_off_source_detections for r in res_results)
             raw["optical_residual_peak_snr"] = max(
                 (r.max_off_source_snr for r in res_results), default=0.0

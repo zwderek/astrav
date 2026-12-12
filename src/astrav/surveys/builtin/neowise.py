@@ -24,7 +24,8 @@ DAYS_PER_JULIAN_YEAR = 365.25
 
 ALLWISE_SELCOLS = (
     "designation,ra,dec,w1mpro,w1sigmpro,w2mpro,w2sigmpro,w3mpro,w3sigmpro,"
-    "w4mpro,w4sigmpro,w4rchi2,w4snr,w4sky,w4sigsk,cc_flags,ext_flg,var_flg,ph_qual,moon_lev"
+    "w4mpro,w4sigmpro,w4rchi2,w4snr,w4sky,w4sigsk,cc_flags,ext_flg,var_flg,ph_qual,moon_lev,"
+    "j_m_2mass,j_msig_2mass,h_m_2mass,h_msig_2mass,k_m_2mass,k_msig_2mass"
 )
 W4_CIRRUS_SELCOLS = "designation,ra,dec,w4sky,w4sigsk,w4mpro"
 NEOWISE_SELCOLS = (
@@ -330,7 +331,7 @@ class NeowiseSurveyPlugin:
         *,
         radius_arcsec: float = 3.0,
         cirrus_radius_arcsec: float = 120.0,
-        maxrec: int = 2000,
+        maxrec: int = 10000,
         use_gator: bool = True,
         gator_timeout_s: float = 60.0,
     ) -> None:
@@ -365,7 +366,8 @@ class NeowiseSurveyPlugin:
         return (
             "SELECT designation, ra, dec, "
             "w1mpro, w1sigmpro, w2mpro, w2sigmpro, w3mpro, w3sigmpro, w4mpro, w4sigmpro, "
-            "w4rchi2, w4snr, w4sky, w4sigsk, cc_flags, ext_flg, var_flg, ph_qual, moon_lev "
+            "w4rchi2, w4snr, w4sky, w4sigsk, cc_flags, ext_flg, var_flg, ph_qual, moon_lev, "
+            "j_m_2mass, j_msig_2mass, h_m_2mass, h_msig_2mass, k_m_2mass, k_msig_2mass "
             f"FROM {ALLWISE_TABLE} "
             "WHERE CONTAINS(POINT('ICRS', ra, dec), "
             f"CIRCLE('ICRS', {candidate.ra_deg:.6f}, {candidate.dec_deg:.6f}, "
@@ -489,8 +491,25 @@ class NeowiseSurveyPlugin:
         cirrus_stats = compute_w4_cirrus_variance(cirrus_payload.records)
         cirrus_stats["status"] = str(cirrus_payload.status)
 
-        lc_stats = compute_neowise_lightcurve_stats(neo_payload.records)
-        lc_stats["status"] = str(neo_payload.status)
+        if neo_payload.status == FetchStatus.TRUNCATED_ABORT:
+            lc_stats: dict[str, Any] = {
+                "n_epochs_raw": len(neo_payload.records),
+                "n_epochs_clean": 0,
+                "baseline_years": None,
+                "w1_weighted_mean_mag": None,
+                "w2_weighted_mean_mag": None,
+                "w1_reduced_chi2": None,
+                "w2_reduced_chi2": None,
+                "w1_slope_mag_yr": None,
+                "w1_slope_err_mag_yr": None,
+                "w2_slope_mag_yr": None,
+                "w2_slope_err_mag_yr": None,
+                "stetson_j_w1_w2": None,
+                "status": str(neo_payload.status),
+            }
+        else:
+            lc_stats = compute_neowise_lightcurve_stats(neo_payload.records)
+            lc_stats["status"] = str(neo_payload.status)
 
         w1_mag = (
             (_finite_float(allwise_primary.get("w1mpro")) if allwise_primary else None)
@@ -595,6 +614,15 @@ class NeowiseSurveyPlugin:
             "w2mpro": w2_mag,
             "w3mpro": _finite_float(allwise_primary.get("w3mpro")) if allwise_primary else None,
             "w4mpro": _finite_float(allwise_primary.get("w4mpro")) if allwise_primary else None,
+            "j_m_2mass": (
+                _finite_float(allwise_primary.get("j_m_2mass")) if allwise_primary else None
+            ),
+            "h_m_2mass": (
+                _finite_float(allwise_primary.get("h_m_2mass")) if allwise_primary else None
+            ),
+            "k_m_2mass": (
+                _finite_float(allwise_primary.get("k_m_2mass")) if allwise_primary else None
+            ),
             "cc_flags": allwise_primary.get("cc_flags") if allwise_primary else None,
             "ext_flg": allwise_primary.get("ext_flg") if allwise_primary else None,
             "var_flg": allwise_primary.get("var_flg") if allwise_primary else None,

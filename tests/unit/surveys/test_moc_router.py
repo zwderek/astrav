@@ -32,7 +32,7 @@ EXPECTED_SURVEYS = [
 
 @pytest.mark.unit
 def test_default_11_surveys_and_exact_boundaries(tmp_path: Path) -> None:
-    """All 11 Milestone M2 survey masks register and obey exact declination and Galactic bounds."""
+    """All 11 default survey masks register and obey exact declination and Galactic bounds."""
     # Create a synthetic cached Euclid DR1-Foundation MOC around (53.12, -27.81).
     euclid_cone = MocSurveyRouter.cone_moc(53.12, -27.81, 1.0, max_depth=8)
     euclid_cone.save(str(tmp_path / EUCLID_DR1_MOC_FILENAME), format="fits", overwrite=True)

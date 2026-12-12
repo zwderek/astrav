@@ -180,6 +180,21 @@ class DockerAirgapSandboxRunner:
         return f"docker:{self.image}"
 
 
+APPTAINER_SANDBOX_ENV = ",".join(
+    (
+        "OMP_NUM_THREADS=1",
+        "OPENBLAS_NUM_THREADS=1",
+        "MKL_NUM_THREADS=1",
+        "PYTHONHASHSEED=0",
+        "ASTROPY_ALLOW_INTERNET=False",
+        "ASTROPY_CONFIG_DIR=/opt/astrav/config/astropy",
+        "ASTROPY_CACHE_DIR=/tmp/astropy_cache",
+        "MPLCONFIGDIR=/tmp/mpl",
+        "HOME=/tmp",
+    )
+)
+
+
 class ApptainerHpcSandboxRunner:
     """Air-gapped HPC Apptainer ``.sif`` SandboxRunner matching Docker SHA-256 parity."""
 
@@ -207,7 +222,7 @@ class ApptainerHpcSandboxRunner:
             "--no-home",
             "--cleanenv",
             "--env",
-            "OMP_NUM_THREADS=1,OPENBLAS_NUM_THREADS=1,PYTHONHASHSEED=0,ASTROPY_ALLOW_INTERNET=False",
+            APPTAINER_SANDBOX_ENV,
             "-B",
             f"{self.scratch_tmp}:/tmp:rw",
             "-B",
@@ -215,6 +230,7 @@ class ApptainerHpcSandboxRunner:
             "-B",
             f"{output_dir.resolve()}:/outputs:rw",
             str(self.sif_path),
+            "/usr/local/bin/sandbox-entrypoint.sh",
             "astrav-sandbox",
             "run-batch",
             "/inputs/batch.json",

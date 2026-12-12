@@ -127,6 +127,7 @@ provenance_lock = "astrav.guardrails.provenance:ProvenanceNumberLockFalsifier"
 [project.entry-points."astrav.sources"]
 coldcase_table = "astrav.sources.coldcase:ColdCaseTableSource"
 preregistered_sweep = "astrav.sources.sweep:PreRegisteredSweepSource"
+gaia_dr4_controls = "astrav.sources.controls:GaiaDr4ControlSource"
 
 [dependency-groups]
 dev = [
@@ -166,6 +167,7 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "TID251"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+norecursedirs = ["fixtures", "__pycache__", ".*"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [

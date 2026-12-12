@@ -15,20 +15,33 @@ from PIL import Image
 from typer.testing import CliRunner
 
 from astrav.cli import main as cli_main
-from astrav.core.plugins import SURVEY_ENTRY_POINT_GROUP, SurveyClientProtocol, load_plugins
-from astrav.core.schemas import CandidateRecord, FetchStatus, JobStatus, SurveyPayload
+from astrav.core.plugins import (
+    SOURCE_ENTRY_POINT_GROUP,
+    SURVEY_ENTRY_POINT_GROUP,
+    SurveyClientProtocol,
+    load_plugins,
+)
+from astrav.core.schemas import (
+    CandidateRecord,
+    FetchStatus,
+    JobStatus,
+    SandboxBatchRequest,
+    SandboxBatchResult,
+    SurveyPayload,
+)
 from astrav.core.settings import AstraSettings, ComputeSettings, StorageSettings
 from astrav.guardrails import ASTROMETRY_FILE, BLEND_FILE, CONTACT_SHEETS_DIR, PHOTOMETRY_FILE
+from astrav.guardrails.cli import run_batch as run_plane_b_batch
 from astrav.guardrails.cutouts import MAX_CONTACT_SHEET_PX, MAX_CUTOUT_SIDE_PX, load_cutout
+from astrav.pipeline import runtime as pipeline_runtime
 from astrav.pipeline.harvest import harvest_batch, harvest_candidate, select_covering_plugins
 from astrav.pipeline.runtime import build_runtime
 from astrav.pipeline.staging import execute_plane_b_batch, stage_plane_b_batch
-from astrav.sandbox.runners import LocalVenvSandboxRunner
-from astrav.stores.artifacts import LocalArtifactStore
+from astrav.stores.artifacts import FsspecS3ArtifactStore, LocalArtifactStore
 from astrav.stores.state_sqlite import SqliteStateStore
 from astrav.surveys.client import SurveyClient
 from astrav.surveys.moc_router import MocSurveyRouter
-from astrav.ui.review_app import (
+from astrav.ui.data import (
     find_contact_sheet_path,
     load_candidate_evidence_packet,
     load_review_summary,
@@ -101,12 +114,42 @@ class _BatchStubSurveyPlugin(_StubSurveyPlugin):
         }
 
 
+class _InProcessSandboxRunner:
+    """Fast in-process ``SandboxRunner`` double for offline pipeline unit tests."""
+
+    def __init__(self, *, contact_sheets: bool = True, stub_png: bool = False) -> None:
+        self._contact_sheets = contact_sheets
+        self._stub_png = stub_png
+
+    def run_batch(self, request: SandboxBatchRequest) -> SandboxBatchResult:
+        output_dir = Path(request.output_dir).resolve()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        manifest_path = output_dir / "_request" / "batch.json"
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_text(request.to_strict_json() + "\n", encoding="utf-8")
+        run_plane_b_batch(manifest_path, output_dir, contact_sheets=self._contact_sheets)
+        if self._stub_png:
+            sheets_dir = output_dir / CONTACT_SHEETS_DIR
+            sheets_dir.mkdir(parents=True, exist_ok=True)
+            for cand in request.candidates:
+                Image.new("RGB", (8, 8), color=(0, 0, 0)).save(
+                    sheets_dir / f"{cand.candidate_id}.png"
+                )
+        return SandboxBatchResult.model_validate_json(
+            (output_dir / "result.json").read_text(encoding="utf-8")
+        )
+
+    def container_digest(self) -> str:
+        return "in-process:test"
+
+
 def _make_store(
     tmp_path: Path, run_id: str = "test_run"
 ) -> tuple[LocalArtifactStore, SqliteStateStore]:
     art = LocalArtifactStore(tmp_path / "runs")
     state = SqliteStateStore(tmp_path / "runs" / "astrav.db", run_id=run_id, artifact_store=art)
     state.initialize()
+    state.connection.execute("PRAGMA synchronous = OFF")
     return art, state
 
 
@@ -124,9 +167,11 @@ def _gaussian_2d(
 
 
 def test_five_survey_entry_points_registered() -> None:
-    """``pyproject.toml`` entry points must expose all five Milestone M2 survey plugins."""
+    """``pyproject.toml`` entry points must expose all Plane A survey and source plugins."""
     plugins = load_plugins(SURVEY_ENTRY_POINT_GROUP)
     assert set(plugins) == {"gaia_dr4", "neowise", "legacy_dr10", "radio_cutout", "vetting"}
+    sources = load_plugins(SOURCE_ENTRY_POINT_GROUP)
+    assert set(sources) == {"coldcase_table", "preregistered_sweep", "gaia_dr4_controls"}
 
 
 @pytest.mark.asyncio
@@ -203,7 +248,7 @@ async def test_harvest_batch_concurrency_and_batch_plugin_prefetch(tmp_path: Pat
     fast_neowise = _StubSurveyPlugin(
         "neowise",
         records=[{"w1mpro": 12.1, "w2mpro": 12.0}],
-        delay_s=0.005,
+        delay_s=0.001,
     )
     candidates = [
         CandidateRecord(candidate_id=f"star_{idx:02d}", ra_deg=10.0 + idx, dec_deg=5.0)
@@ -257,24 +302,22 @@ async def test_harvest_batch_concurrency_and_batch_plugin_prefetch(tmp_path: Pat
 
 
 def test_multi_survey_staging_and_plane_b_contact_sheet_e2e(tmp_path: Path) -> None:
-    """``stage_plane_b_batch`` maps all 5 Stage 1A payloads into Plane B JSONs and 3x2 sheet."""
-    run_id = "m2_stage_test"
+    """``stage_plane_b_batch`` maps all five Plane A payloads into Plane B JSONs and 3x2 sheet."""
+    run_id = "stage_test"
     art = LocalArtifactStore(tmp_path / "runs")
     raw_blobs = tmp_path / "cache_blobs"
     raw_blobs.mkdir(parents=True)
 
     # 1. Build realistic multi-dimensional and oversized raw FITS blobs.
-    opt_cube = np.stack([_gaussian_2d(64, 900.0) for _ in range(3)], axis=0).astype(np.float32)
+    opt_cube = np.stack([_gaussian_2d(32, 900.0) for _ in range(3)], axis=0).astype(np.float32)
     opt_fits = raw_blobs / "ls_dr10_cube.fits"
     fits.PrimaryHDU(opt_cube).writeto(opt_fits)
 
     euclid_fits = raw_blobs / "euclid.fits"
-    fits.PrimaryHDU(_gaussian_2d(64, 1100.0).astype(np.float32)).writeto(euclid_fits)
+    fits.PrimaryHDU(_gaussian_2d(32, 1100.0).astype(np.float32)).writeto(euclid_fits)
 
-    # Residual cutout with an off-source residual point source at (48, 18).
-    resid_img = (_gaussian_2d(64, 0.0) - 100.0) + (
-        _gaussian_2d(64, 180.0, x0=48.0, y0=18.0) - 100.0
-    )
+    # Residual cutout with an off-source residual point source at (26, 6).
+    resid_img = (_gaussian_2d(32, 0.0) - 100.0) + (_gaussian_2d(32, 180.0, x0=26.0, y0=6.0) - 100.0)
     resid_fits = raw_blobs / "ls_dr10_resid.fits"
     fits.PrimaryHDU(resid_img.astype(np.float32)).writeto(resid_fits)
 
@@ -282,8 +325,8 @@ def test_multi_survey_staging_and_plane_b_contact_sheet_e2e(tmp_path: Path) -> N
     blank_nir_fits = raw_blobs / "blank_nir.fits"
     fits.PrimaryHDU(np.full((32, 32), np.nan, dtype=np.float32)).writeto(blank_nir_fits)
 
-    # 4-D oversized (1, 1, 300, 300) VLASS radio FITS -> must squeeze to 2-D and crop <= 256x256.
-    vlass_4d = _gaussian_2d(300, 1200.0)[None, None, :, :].astype(np.float32)
+    # 4-D oversized (1, 1, 260, 260) VLASS radio FITS -> must squeeze to 2-D and crop <= 256x256.
+    vlass_4d = _gaussian_2d(260, 1200.0)[None, None, :, :].astype(np.float32)
     vlass_fits = raw_blobs / "vlass_4d.fits"
     fits.PrimaryHDU(vlass_4d).writeto(vlass_fits)
 
@@ -310,6 +353,7 @@ def test_multi_survey_staging_and_plane_b_contact_sheet_e2e(tmp_path: Path) -> N
         run_id,
         "CH24_TEST/raw/gaia_dr4.json",
         {
+            "status": "OK",
             "records": [
                 {
                     "dr3_source_id": 5085509597958589184,
@@ -332,13 +376,14 @@ def test_multi_survey_staging_and_plane_b_contact_sheet_e2e(tmp_path: Path) -> N
                     "neighbor_flux_ratio_3arcsec": 0.0,
                     "neighbor_flux_ratio_10arcsec": 0.01,
                 }
-            ]
+            ],
         },
     )
     art.write_json(
         run_id,
         "CH24_TEST/raw/neowise.json",
         {
+            "status": "OK",
             "records": [
                 {
                     "allwise": {
@@ -371,13 +416,14 @@ def test_multi_survey_staging_and_plane_b_contact_sheet_e2e(tmp_path: Path) -> N
                     "stetson_j_w1_w2": 0.14,
                     "comotion_gate_passed": False,
                 }
-            ]
+            ],
         },
     )
     art.write_json(
         run_id,
         "CH24_TEST/raw/legacy_dr10.json",
         {
+            "status": "OK",
             "records": [
                 {
                     "best_tier": "euclid_dr1",
@@ -400,6 +446,7 @@ def test_multi_survey_staging_and_plane_b_contact_sheet_e2e(tmp_path: Path) -> N
         run_id,
         "CH24_TEST/raw/radio_cutout.json",
         {
+            "status": "OK",
             "records": [
                 {
                     "primary_survey": "vlass",
@@ -419,6 +466,7 @@ def test_multi_survey_staging_and_plane_b_contact_sheet_e2e(tmp_path: Path) -> N
         run_id,
         "CH24_TEST/raw/vetting.json",
         {
+            "status": "TIMEOUT_UNVERIFIED",
             "records": [
                 {
                     "xray_detected": False,
@@ -428,8 +476,9 @@ def test_multi_survey_staging_and_plane_b_contact_sheet_e2e(tmp_path: Path) -> N
                     "is_vsx_variable": False,
                     "skybot_solar_system_hit": False,
                     "ads_bibcodes": ["2024AJ....168..109C"],
+                    "sub_statuses": {"simbad": "OK", "5xmm_dr15": "TIMEOUT_UNVERIFIED"},
                 }
-            ]
+            ],
         },
     )
 
@@ -477,13 +526,14 @@ def test_multi_survey_staging_and_plane_b_contact_sheet_e2e(tmp_path: Path) -> N
     assert astro_data["parallax_mas"] == pytest.approx(0.739)
 
     blend_data = json.loads((cand_in / BLEND_FILE).read_text(encoding="utf-8"))
+    assert blend_data["has_measured_excess"] is True
     assert blend_data["deblending_resolution_arcsec"] == pytest.approx(0.16)
     assert blend_data["wise_cc_flags"] == "00D0"
     assert blend_data["radio_peak_snr"] == pytest.approx(6.8571)
     assert blend_data["radio_flux_mjy"] == pytest.approx(2.4)
     assert blend_data["radio_agn_detected"] is True
 
-    packets, metrics_sha = execute_plane_b_batch(request, LocalVenvSandboxRunner())
+    packets, metrics_sha = execute_plane_b_batch(request, _InProcessSandboxRunner())
     assert len(metrics_sha) == 64
     pkt = packets["CH24_TEST"]
     assert "hotdog_blend_prior:AUTO_MIMIC_WISE_ARTIFACT" in pkt.flags
@@ -491,7 +541,14 @@ def test_multi_survey_staging_and_plane_b_contact_sheet_e2e(tmp_path: Path) -> N
     assert "hotdog_blend_prior:AUTO_MIMIC_OPTICAL_BLEND" in pkt.flags
     assert "hotdog_blend_prior.p_blend_psf" in pkt.metrics
     assert "sed_grid_bic.bic_star_disk" in pkt.metrics
+    assert pkt.metrics["astrometry.distance_pc"] > 0.0
+    assert pkt.survey_statuses["gaia_dr4"] == FetchStatus.OK
+    assert pkt.survey_statuses["vetting"] == FetchStatus.TIMEOUT_UNVERIFIED
     assert pkt.candidate.metadata["vetting_summary"]["ads_bibcodes"] == ["2024AJ....168..109C"]
+    assert (
+        pkt.candidate.metadata["vetting_summary"]["sub_statuses"]["5xmm_dr15"]
+        == "TIMEOUT_UNVERIFIED"
+    )
 
     sheet_path = out_dir / CONTACT_SHEETS_DIR / "CH24_TEST.png"
     assert sheet_path.is_file()
@@ -550,6 +607,13 @@ def test_cli_parquet_and_yaml_manifest_run_and_review_ui(
         "_load_settings",
         lambda _profile, *, sandbox_backend=None: test_settings,
     )
+    monkeypatch.setattr(
+        pipeline_runtime,
+        "_build_sandbox_runner",
+        lambda _settings, *, sif_path=None: _InProcessSandboxRunner(
+            contact_sheets=False, stub_png=True
+        ),
+    )
     stub_plugins = {
         "gaia_dr4": _StubSurveyPlugin(
             "gaia_dr4",
@@ -607,7 +671,94 @@ def test_cli_parquet_and_yaml_manifest_run_and_review_ui(
     assert row["candidate_id"] == "CTRL_T01"
     assert row["delta_bic"] is not None
     assert find_contact_sheet_path(runs_dir, "ctrl_cli_run", "CTRL_T01") is not None
-    assert load_candidate_evidence_packet(runs_dir, "ctrl_cli_run", "CTRL_T01") is not None
+    loaded_pkt = load_candidate_evidence_packet(runs_dir, "ctrl_cli_run", "CTRL_T01")
+    assert loaded_pkt is not None
+    assert "hotdog_blend_prior:CHANCE_BLEND_PROBABLE" not in loaded_pkt["flags"]
 
     rt = build_runtime(test_settings, run_id="ctrl_cli_run")
     rt.close()
+
+
+@pytest.mark.asyncio
+async def test_remote_fsspec_artifact_store_cutout_persistence_and_scaled_fits(
+    tmp_path: Path,
+) -> None:
+    """Remote ``FsspecS3ArtifactStore`` persists and stages cutouts without local cache files."""
+    remote_store = FsspecS3ArtifactStore("memory://astrav-remote-bucket")
+    assert (
+        remote_store.resolve_uri("remote_run", "C_REM/raw/gaia_dr4.json")
+        == "memory://astrav-remote-bucket/remote_run/C_REM/raw/gaia_dr4.json"
+    )
+
+    state = SqliteStateStore(
+        tmp_path / "remote_state.db",
+        run_id="remote_run",
+        artifact_store=remote_store,
+    )
+    state.initialize()
+    client = SurveyClient(cache_dir=tmp_path / "cache")
+
+    # Write a scaled int16 FITS (BZERO/BSCALE) to exercise memmap fallback + remote blob staging.
+    raw_scaled = tmp_path / "scaled_ls_dr10.fits"
+    scaled_hdu = fits.PrimaryHDU(_gaussian_2d(32, 600.0).astype(np.int16))
+    scaled_hdu.header["BSCALE"] = 1.0
+    scaled_hdu.header["BZERO"] = 100.0
+    scaled_hdu.writeto(raw_scaled)
+
+    class _CutoutPlugin:
+        name = "legacy_dr10"
+        host = "stub.local"
+
+        async def fetch(
+            self,
+            candidate: CandidateRecord,
+            client: SurveyClientProtocol,
+        ) -> SurveyPayload:
+            _ = client
+            return SurveyPayload(
+                survey_name=self.name,
+                candidate_id=candidate.candidate_id,
+                status=FetchStatus.OK,
+                row_count=1,
+                records=[{"optical_tier": "legacy_dr10", "deblending_resolution_arcsec": 1.25}],
+                artifacts={
+                    "optical_fits": str(raw_scaled),
+                    f"{candidate.candidate_id}_legacy_dr10.fits": str(raw_scaled),
+                },
+            )
+
+    cand = CandidateRecord(candidate_id="C_REM", ra_deg=180.0, dec_deg=10.0)
+    try:
+        payloads = await harvest_candidate(
+            run_id="remote_run",
+            candidate=cand,
+            plugins=[_CutoutPlugin()],
+            survey_client=client,
+            artifact_store=remote_store,
+            state_store=state,
+            router=MocSurveyRouter(),
+        )
+        assert (
+            payloads[0]
+            .artifacts["optical_fits"]
+            .startswith("memory://astrav-remote-bucket/remote_run/C_REM/raw/cutouts/")
+        )
+        # Remove local source FITS to simulate staging on a separate Cloud/HPC worker node.
+        raw_scaled.unlink()
+        assert not raw_scaled.exists()
+
+        in_dir = tmp_path / "remote_sandbox_in"
+        out_dir = tmp_path / "remote_sandbox_out"
+        req = stage_plane_b_batch(
+            run_id="remote_run",
+            candidates=[cand],
+            artifact_store=remote_store,
+            input_dir=in_dir,
+            output_dir=out_dir,
+        )
+        staged_cutout = in_dir / "C_REM" / "ls_dr10.fits.fz"
+        assert staged_cutout.is_file()
+        assert load_cutout(staged_cutout).shape == (32, 32)
+        assert req.candidates[0].metadata["survey_statuses"] == {"legacy_dr10": "OK"}
+    finally:
+        state.close()

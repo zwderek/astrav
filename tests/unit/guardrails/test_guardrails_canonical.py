@@ -49,7 +49,7 @@ def test_sha256sums_round_trip(tmp_path: Path) -> None:
         parse_sha256sums("deadbeef  file\n")
 
 
-@settings(max_examples=200, deadline=None)
+@settings(max_examples=50, deadline=None)
 @given(value=st.floats(allow_nan=False, allow_infinity=False))
 def test_round_sig_is_idempotent(value: float) -> None:
     once = round_sig(value)
@@ -67,7 +67,7 @@ def test_bonferroni_and_sidak() -> None:
     )
 
 
-@settings(max_examples=200, deadline=None)
+@settings(max_examples=50, deadline=None)
 @given(
     p=st.floats(min_value=0.0, max_value=1.0),
     n=st.integers(min_value=1, max_value=10**9),

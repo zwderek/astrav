@@ -7,10 +7,10 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt, wait_exponential
 
@@ -21,6 +21,8 @@ from astrav.surveys.http_archive import (
     RetryableArchiveError,
     parse_tabular_text,
 )
+
+T = TypeVar("T")
 
 
 @asynccontextmanager
@@ -123,6 +125,55 @@ class SurveyClient:
             return self.rate_limit_lease.acquire(host, ttl_s=self.timeout_s)
         return _noop_lease(host)
 
+    async def _run_with_retry(
+        self,
+        host: str,
+        operation: Callable[[], Awaitable[T]],
+        default: T,
+    ) -> T:
+        """Run one archive request under per-host semaphore, lease, and exponential retry."""
+        result = default
+        async with self._host_semaphore(host), self._acquire_lease(host):
+            retrying = AsyncRetrying(
+                stop=stop_after_attempt(max(1, self.max_retries + 1)),
+                wait=wait_exponential(multiplier=0.05, min=0.05, max=2.0),
+                retry=retry_if_exception_type(RetryableArchiveError),
+                reraise=True,
+            )
+            try:
+                async for attempt in retrying:
+                    with attempt:
+                        try:
+                            result = await operation()
+                        except RetryableArchiveError as exc:
+                            if exc.retry_after_s:
+                                await asyncio.sleep(min(exc.retry_after_s, 2.0))
+                            raise
+            except RetryableArchiveError:
+                return default
+        return result
+
+    def _read_cached_payload(
+        self,
+        cache_file: Path,
+        *,
+        candidate_id: str,
+        survey_name: str,
+    ) -> SurveyPayload | None:
+        if not cache_file.exists():
+            return None
+        self._touch(cache_file)
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        cached["candidate_id"] = candidate_id
+        cached["survey_name"] = survey_name
+        return SurveyPayload.model_validate(cached)
+
+    def _write_cached_payload(self, cache_file: Path, payload: SurveyPayload) -> None:
+        if payload.status in (FetchStatus.OK, FetchStatus.EMPTY_VERIFIED):
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(payload.to_strict_json(), encoding="utf-8")
+            self.prune_cache()
+
     async def query_tap(
         self,
         survey_name: str,
@@ -147,52 +198,36 @@ class SurveyClient:
             }
         )
         cache_file = self._cache_path(query_sha, ".json")
-        if cache_file.exists():
-            self._touch(cache_file)
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            cached["candidate_id"] = candidate_id
-            cached["survey_name"] = survey_name
-            return SurveyPayload.model_validate(cached)
+        cached = self._read_cached_payload(
+            cache_file, candidate_id=candidate_id, survey_name=survey_name
+        )
+        if cached is not None:
+            return cached
 
         eff_timeout = self.timeout_s if timeout_s is None else timeout_s
         cookies = self._host_cookies.get(host)
-        status = FetchStatus.TIMEOUT_UNVERIFIED
-        records: list[dict[str, Any]] = []
-        async with self._host_semaphore(host), self._acquire_lease(host):
-            retrying = AsyncRetrying(
-                stop=stop_after_attempt(max(1, self.max_retries + 1)),
-                wait=wait_exponential(multiplier=0.05, min=0.05, max=2.0),
-                retry=retry_if_exception_type(RetryableArchiveError),
-                reraise=True,
+
+        async def _call() -> tuple[FetchStatus, list[dict[str, Any]]]:
+            if isinstance(self.archive_client, HttpxArchiveClient):
+                return await self.archive_client.query_tap(
+                    endpoint,
+                    adql,
+                    maxrec=maxrec,
+                    timeout_s=eff_timeout,
+                    headers=headers,
+                    cookies=cookies,
+                    tap_format=tap_format,
+                )
+            return await self.archive_client.query_tap(
+                endpoint,
+                adql,
+                maxrec=maxrec,
+                timeout_s=eff_timeout,
             )
-            try:
-                async for attempt in retrying:
-                    with attempt:
-                        try:
-                            if isinstance(self.archive_client, HttpxArchiveClient):
-                                status, records = await self.archive_client.query_tap(
-                                    endpoint,
-                                    adql,
-                                    maxrec=maxrec,
-                                    timeout_s=eff_timeout,
-                                    headers=headers,
-                                    cookies=cookies,
-                                    tap_format=tap_format,
-                                )
-                            else:
-                                status, records = await self.archive_client.query_tap(
-                                    endpoint,
-                                    adql,
-                                    maxrec=maxrec,
-                                    timeout_s=eff_timeout,
-                                )
-                        except RetryableArchiveError as exc:
-                            if exc.retry_after_s:
-                                await asyncio.sleep(min(exc.retry_after_s, 2.0))
-                            raise
-            except RetryableArchiveError:
-                status = FetchStatus.TIMEOUT_UNVERIFIED
-                records = []
+
+        status, records = await self._run_with_retry(
+            host, _call, (FetchStatus.TIMEOUT_UNVERIFIED, [])
+        )
 
         warnings: list[str] = []
         if status == FetchStatus.TRUNCATED_ABORT or len(records) >= maxrec:
@@ -211,10 +246,7 @@ class SurveyClient:
             records=records,
             warnings=warnings,
         )
-        if status in (FetchStatus.OK, FetchStatus.EMPTY_VERIFIED):
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(payload.to_strict_json(), encoding="utf-8")
-            self.prune_cache()
+        self._write_cached_payload(cache_file, payload)
         return payload
 
     async def query_gator(
@@ -229,65 +261,76 @@ class SurveyClient:
         timeout_s: float | None = None,
     ) -> SurveyPayload:
         """Execute a rate-limited, cached IRSA Gator cone query with MAXREC truncation guard."""
+        req_params = dict(params)
+        req_params.setdefault("outfmt", "3")
+        return await self.query_scs(
+            survey_name,
+            host,
+            endpoint,
+            req_params,
+            candidate_id=candidate_id,
+            maxrec=maxrec,
+            timeout_s=timeout_s,
+            cache_kind="gator",
+        )
+
+    async def query_scs(
+        self,
+        survey_name: str,
+        host: str,
+        endpoint: str,
+        params: dict[str, Any],
+        *,
+        candidate_id: str,
+        maxrec: int,
+        timeout_s: float | None = None,
+        cache_kind: str = "scs",
+    ) -> SurveyPayload:
+        """Execute a rate-limited, cached Simple Cone Search GET query with MAXREC guard."""
         query_sha = self._query_hash(
-            {"kind": "gator", "endpoint": endpoint, "params": params, "maxrec": maxrec}
+            {"kind": cache_kind, "endpoint": endpoint, "params": params, "maxrec": maxrec}
         )
         cache_file = self._cache_path(query_sha, ".json")
-        if cache_file.exists():
-            self._touch(cache_file)
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            cached["candidate_id"] = candidate_id
-            cached["survey_name"] = survey_name
-            return SurveyPayload.model_validate(cached)
+        cached = self._read_cached_payload(
+            cache_file, candidate_id=candidate_id, survey_name=survey_name
+        )
+        if cached is not None:
+            return cached
 
         eff_timeout = self.timeout_s if timeout_s is None else timeout_s
         cookies = self._host_cookies.get(host)
-        status = FetchStatus.TIMEOUT_UNVERIFIED
-        records: list[dict[str, Any]] = []
-        async with self._host_semaphore(host), self._acquire_lease(host):
-            retrying = AsyncRetrying(
-                stop=stop_after_attempt(max(1, self.max_retries + 1)),
-                wait=wait_exponential(multiplier=0.05, min=0.05, max=2.0),
-                retry=retry_if_exception_type(RetryableArchiveError),
-                reraise=True,
+
+        async def _call() -> tuple[FetchStatus, list[dict[str, Any]]]:
+            if isinstance(self.archive_client, HttpxArchiveClient):
+                return await self.archive_client.query_scs(
+                    endpoint,
+                    params,
+                    maxrec=maxrec,
+                    timeout_s=eff_timeout,
+                    cookies=cookies,
+                )
+            b_status, raw = await self.archive_client.fetch_bytes(
+                endpoint,
+                params=params,
+                timeout_s=eff_timeout,
             )
-            try:
-                async for attempt in retrying:
-                    with attempt:
-                        try:
-                            if isinstance(self.archive_client, HttpxArchiveClient):
-                                status, records = await self.archive_client.query_gator(
-                                    endpoint,
-                                    params,
-                                    maxrec=maxrec,
-                                    timeout_s=eff_timeout,
-                                    cookies=cookies,
-                                )
-                            else:
-                                b_status, raw = await self.archive_client.fetch_bytes(
-                                    endpoint,
-                                    params=params,
-                                    timeout_s=eff_timeout,
-                                )
-                                if b_status == FetchStatus.OK and raw:
-                                    status, records = parse_tabular_text(
-                                        raw.decode("utf-8", errors="replace"),
-                                        maxrec=maxrec,
-                                    )
-                                else:
-                                    status, records = b_status, []
-                        except RetryableArchiveError as exc:
-                            if exc.retry_after_s:
-                                await asyncio.sleep(min(exc.retry_after_s, 2.0))
-                            raise
-            except RetryableArchiveError:
-                status = FetchStatus.TIMEOUT_UNVERIFIED
-                records = []
+            if b_status == FetchStatus.OK and raw:
+                return parse_tabular_text(
+                    raw.decode("utf-8", errors="replace"),
+                    maxrec=maxrec,
+                )
+            return b_status, []
+
+        status, records = await self._run_with_retry(
+            host, _call, (FetchStatus.TIMEOUT_UNVERIFIED, [])
+        )
 
         warnings: list[str] = []
         if status == FetchStatus.TRUNCATED_ABORT or len(records) >= maxrec:
             status = FetchStatus.TRUNCATED_ABORT
-            warnings.append(f"gator_truncated_abort:row_count={len(records)}>=maxrec={maxrec}")
+            warnings.append(
+                f"{cache_kind}_truncated_abort:row_count={len(records)}>=maxrec={maxrec}"
+            )
         elif status == FetchStatus.OK and len(records) == 0:
             status = FetchStatus.EMPTY_VERIFIED
 
@@ -301,10 +344,7 @@ class SurveyClient:
             records=records,
             warnings=warnings,
         )
-        if status in (FetchStatus.OK, FetchStatus.EMPTY_VERIFIED):
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(payload.to_strict_json(), encoding="utf-8")
-            self.prune_cache()
+        self._write_cached_payload(cache_file, payload)
         return payload
 
     async def query_tap_upload(
@@ -340,56 +380,39 @@ class SurveyClient:
             }
         )
         cache_file = self._cache_path(query_sha, ".json")
-        if cache_file.exists():
-            self._touch(cache_file)
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            cached["candidate_id"] = candidate_id
-            cached["survey_name"] = survey_name
-            return SurveyPayload.model_validate(cached)
+        cached = self._read_cached_payload(
+            cache_file, candidate_id=candidate_id, survey_name=survey_name
+        )
+        if cached is not None:
+            return cached
 
         eff_timeout = self.timeout_s if timeout_s is None else timeout_s
         cookies = self._host_cookies.get(host)
-        status = FetchStatus.TIMEOUT_UNVERIFIED
-        records: list[dict[str, Any]] = []
 
-        async with self._host_semaphore(host), self._acquire_lease(host):
-            retrying = AsyncRetrying(
-                stop=stop_after_attempt(max(1, self.max_retries + 1)),
-                wait=wait_exponential(multiplier=0.05, min=0.05, max=2.0),
-                retry=retry_if_exception_type(RetryableArchiveError),
-                reraise=True,
+        async def _call() -> tuple[FetchStatus, list[dict[str, Any]]]:
+            if isinstance(self.archive_client, HttpxArchiveClient):
+                return await self.archive_client.query_tap_upload(
+                    endpoint,
+                    adql,
+                    upload_name=upload_name,
+                    upload_votable=votable_bytes,
+                    maxrec=maxrec,
+                    timeout_s=eff_timeout,
+                    cookies=cookies,
+                    async_mode=async_mode,
+                    cleanup_job=cleanup_job,
+                    poll_interval_s=poll_interval_s,
+                )
+            return await self.archive_client.query_tap(
+                endpoint,
+                adql,
+                maxrec=maxrec,
+                timeout_s=eff_timeout,
             )
-            try:
-                async for attempt in retrying:
-                    with attempt:
-                        try:
-                            if isinstance(self.archive_client, HttpxArchiveClient):
-                                status, records = await self.archive_client.query_tap_upload(
-                                    endpoint,
-                                    adql,
-                                    upload_name=upload_name,
-                                    upload_votable=votable_bytes,
-                                    maxrec=maxrec,
-                                    timeout_s=eff_timeout,
-                                    cookies=cookies,
-                                    async_mode=async_mode,
-                                    cleanup_job=cleanup_job,
-                                    poll_interval_s=poll_interval_s,
-                                )
-                            else:
-                                status, records = await self.archive_client.query_tap(
-                                    endpoint,
-                                    adql,
-                                    maxrec=maxrec,
-                                    timeout_s=eff_timeout,
-                                )
-                        except RetryableArchiveError as exc:
-                            if exc.retry_after_s:
-                                await asyncio.sleep(min(exc.retry_after_s, 2.0))
-                            raise
-            except RetryableArchiveError:
-                status = FetchStatus.TIMEOUT_UNVERIFIED
-                records = []
+
+        status, records = await self._run_with_retry(
+            host, _call, (FetchStatus.TIMEOUT_UNVERIFIED, [])
+        )
 
         warnings: list[str] = []
         if status == FetchStatus.TRUNCATED_ABORT or len(records) >= maxrec:
@@ -408,10 +431,7 @@ class SurveyClient:
             records=records,
             warnings=warnings,
         )
-        if status in (FetchStatus.OK, FetchStatus.EMPTY_VERIFIED):
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(payload.to_strict_json(), encoding="utf-8")
-            self.prune_cache()
+        self._write_cached_payload(cache_file, payload)
         return payload
 
     async def fetch_cutout(
@@ -449,40 +469,25 @@ class SurveyClient:
 
         eff_timeout = self.timeout_s if timeout_s is None else timeout_s
         cookies = self._host_cookies.get(host)
-        status = FetchStatus.TIMEOUT_UNVERIFIED
-        data = b""
-        async with self._host_semaphore(host), self._acquire_lease(host):
-            retrying = AsyncRetrying(
-                stop=stop_after_attempt(max(1, self.max_retries + 1)),
-                wait=wait_exponential(multiplier=0.05, min=0.05, max=2.0),
-                retry=retry_if_exception_type(RetryableArchiveError),
-                reraise=True,
+
+        async def _call() -> tuple[FetchStatus, bytes]:
+            if isinstance(self.archive_client, HttpxArchiveClient):
+                return await self.archive_client.fetch_bytes(
+                    url,
+                    params=params,
+                    headers=headers,
+                    cookies=cookies,
+                    timeout_s=eff_timeout,
+                )
+            return await self.archive_client.fetch_bytes(
+                url,
+                params=params,
+                timeout_s=eff_timeout,
             )
-            try:
-                async for attempt in retrying:
-                    with attempt:
-                        try:
-                            if isinstance(self.archive_client, HttpxArchiveClient):
-                                status, data = await self.archive_client.fetch_bytes(
-                                    url,
-                                    params=params,
-                                    headers=headers,
-                                    cookies=cookies,
-                                    timeout_s=eff_timeout,
-                                )
-                            else:
-                                status, data = await self.archive_client.fetch_bytes(
-                                    url,
-                                    params=params,
-                                    timeout_s=eff_timeout,
-                                )
-                        except RetryableArchiveError as exc:
-                            if exc.retry_after_s:
-                                await asyncio.sleep(min(exc.retry_after_s, 2.0))
-                            raise
-            except RetryableArchiveError:
-                status = FetchStatus.TIMEOUT_UNVERIFIED
-                data = b""
+
+        status, data = await self._run_with_retry(
+            host, _call, (FetchStatus.TIMEOUT_UNVERIFIED, b"")
+        )
 
         artifacts: dict[str, str] = {}
         if status == FetchStatus.OK and data:
@@ -514,58 +519,43 @@ class SurveyClient:
         maxrec: int | None = None,
     ) -> SurveyPayload:
         """Fetch a rate-limited JSON REST endpoint into the bounded LRU cache."""
-        query_sha = self._query_hash({"kind": "json", "url": url, "params": params or {}})
+        query_sha = self._query_hash(
+            {"kind": "json", "url": url, "params": params or {}, "maxrec": maxrec}
+        )
         cache_file = self._cache_path(query_sha, ".json")
-        if cache_file.exists():
-            self._touch(cache_file)
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
-            cached["candidate_id"] = candidate_id
-            cached["survey_name"] = survey_name
-            return SurveyPayload.model_validate(cached)
+        cached = self._read_cached_payload(
+            cache_file, candidate_id=candidate_id, survey_name=survey_name
+        )
+        if cached is not None:
+            return cached
 
         eff_timeout = self.timeout_s if timeout_s is None else timeout_s
         cookies = self._host_cookies.get(host)
-        status = FetchStatus.TIMEOUT_UNVERIFIED
-        raw_json: Any = None
-        async with self._host_semaphore(host), self._acquire_lease(host):
-            retrying = AsyncRetrying(
-                stop=stop_after_attempt(max(1, self.max_retries + 1)),
-                wait=wait_exponential(multiplier=0.05, min=0.05, max=2.0),
-                retry=retry_if_exception_type(RetryableArchiveError),
-                reraise=True,
+
+        async def _call() -> tuple[FetchStatus, Any]:
+            if isinstance(self.archive_client, HttpxArchiveClient):
+                return await self.archive_client.fetch_json(
+                    url,
+                    params=params,
+                    headers=headers,
+                    cookies=cookies,
+                    timeout_s=eff_timeout,
+                )
+            b_status, data = await self.archive_client.fetch_bytes(
+                url,
+                params=params,
+                timeout_s=eff_timeout,
             )
-            try:
-                async for attempt in retrying:
-                    with attempt:
-                        try:
-                            if isinstance(self.archive_client, HttpxArchiveClient):
-                                status, raw_json = await self.archive_client.fetch_json(
-                                    url,
-                                    params=params,
-                                    headers=headers,
-                                    cookies=cookies,
-                                    timeout_s=eff_timeout,
-                                )
-                            else:
-                                b_status, data = await self.archive_client.fetch_bytes(
-                                    url,
-                                    params=params,
-                                    timeout_s=eff_timeout,
-                                )
-                                status = b_status
-                                if b_status == FetchStatus.OK and data:
-                                    try:
-                                        raw_json = json.loads(data.decode("utf-8"))
-                                    except (UnicodeDecodeError, json.JSONDecodeError):
-                                        status = FetchStatus.TIMEOUT_UNVERIFIED
-                                        raw_json = None
-                        except RetryableArchiveError as exc:
-                            if exc.retry_after_s:
-                                await asyncio.sleep(min(exc.retry_after_s, 2.0))
-                            raise
-            except RetryableArchiveError:
-                status = FetchStatus.TIMEOUT_UNVERIFIED
-                raw_json = None
+            if b_status == FetchStatus.OK and data:
+                try:
+                    return b_status, json.loads(data.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return FetchStatus.TIMEOUT_UNVERIFIED, None
+            return b_status, None
+
+        status, raw_json = await self._run_with_retry(
+            host, _call, (FetchStatus.TIMEOUT_UNVERIFIED, None)
+        )
 
         records: list[dict[str, Any]] = []
         if status == FetchStatus.OK:
@@ -593,8 +583,5 @@ class SurveyClient:
             records=records,
             warnings=warnings,
         )
-        if status in (FetchStatus.OK, FetchStatus.EMPTY_VERIFIED):
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(payload.to_strict_json(), encoding="utf-8")
-            self.prune_cache()
+        self._write_cached_payload(cache_file, payload)
         return payload

@@ -15,7 +15,12 @@ from astropy.io import fits
 from astropy.wcs import WCS
 
 from astrav.core.ports import ArtifactStore, SandboxRunner
-from astrav.core.schemas import CandidateRecord, EvidencePacket, SandboxBatchRequest
+from astrav.core.schemas import (
+    CandidateRecord,
+    EvidencePacket,
+    FetchStatus,
+    SandboxBatchRequest,
+)
 from astrav.guardrails import (
     ASTROMETRY_FILE,
     BATCH_MANIFEST_FILE,
@@ -30,7 +35,9 @@ from astrav.guardrails.astrometry import (
 )
 from astrav.guardrails.cutouts import MAX_CUTOUT_SIDE_PX, load_cutout
 from astrav.guardrails.photometry import convert_magnitude_point
-from astrav.stores.artifacts import LocalArtifactStore
+from astrav.stores.artifacts import LocalArtifactStore, _uri_to_local_path
+
+_VALID_FETCH_STATUSES: frozenset[str] = frozenset(s.value for s in FetchStatus)
 
 SURVEY_STAGE_ORDER: tuple[str, ...] = (
     "gaia_dr4",
@@ -112,11 +119,7 @@ def _read_raw_payload(
     plugin_name: str,
 ) -> dict[str, Any] | None:
     rel = f"{candidate_id}/raw/{plugin_name}.json"
-    uri = (
-        artifact_store.resolve_uri(run_id, rel)
-        if isinstance(artifact_store, LocalArtifactStore)
-        else f"{run_id}/{rel}"
-    )
+    uri = artifact_store.resolve_uri(run_id, rel)
     if not artifact_store.exists(uri):
         return None
     return artifact_store.read_json(uri)
@@ -308,7 +311,7 @@ def _extract_photometry_from_surveys(
         if w_mag is not None and _is_wise_detection(ph_qual, idx, w_err):
             _add(band, w_mag, w_err, _DEFAULT_WISE_MAG_ERR)
 
-    # Fallback scan over any additional unrecognized raw payload records (preserves M1 behavior).
+    # Fallback scan over any additional unrecognized raw payload records.
     for payload in payloads_by_plugin.values():
         records = payload.get("records", [])
         if not isinstance(records, list):
@@ -341,11 +344,11 @@ def _extract_photometry_from_surveys(
 def _estimate_excess_flux_mjy(
     candidate: CandidateRecord,
     phot_points: Sequence[Mapping[str, Any]],
-) -> float:
-    """Estimate mid-infrared W3/W4 excess flux density (mJy) for Hot DOG blend priors."""
+) -> tuple[float, bool]:
+    """Return ``(excess_flux_mjy, has_measured_excess)`` for W3/W4 Hot DOG blend priors."""
     explicit = _finite_float(candidate.metadata.get("excess_flux_mjy"))
     if explicit is not None and 1.0e-6 <= explicit <= 1.0e7:
-        return explicit
+        return explicit, True
 
     by_band = {
         str(pt["band"]): float(pt["flux_mjy"])
@@ -369,8 +372,8 @@ def _estimate_excess_flux_mjy(
     if excess_candidates:
         best = max(excess_candidates)
         if best >= 1.0e-4:
-            return min(round(best, 6), 1.0e7)
-    return 0.25
+            return min(round(best, 6), 1.0e7), True
+    return 0.25, False
 
 
 def _angular_sep_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> float:
@@ -387,7 +390,7 @@ def _build_astrometry_payload(
     candidate: CandidateRecord,
     payloads_by_plugin: Mapping[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Build validated Stage 1B ``astrometry.json`` payload from Gaia DR4 and Vetting records."""
+    """Build validated Plane B ``astrometry.json`` payload from Gaia DR4 and Vetting records."""
     meta = candidate.metadata
     gaia_rec = _first_record(payloads_by_plugin.get("gaia_dr4"))
     vet_rec = _first_record(payloads_by_plugin.get("vetting"))
@@ -469,7 +472,7 @@ def _build_blend_payload(
     phot_points: Sequence[Mapping[str, Any]],
     astrometry_dict: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Build Stage 1B ``blend.json`` mapping Gaia, NEOWISE, Legacy, and Radio diagnostics."""
+    """Build Plane B ``blend.json`` mapping Gaia, NEOWISE, Legacy, and Radio diagnostics."""
     meta = candidate.metadata
     gaia_payload = payloads_by_plugin.get("gaia_dr4")
     gaia_rec = _first_record(gaia_payload)
@@ -509,8 +512,10 @@ def _build_blend_payload(
         else:
             centroid_offset = 0.0
 
+    excess_flux_mjy, has_measured_excess = _estimate_excess_flux_mjy(candidate, phot_points)
     blend: dict[str, Any] = {
-        "excess_flux_mjy": _estimate_excess_flux_mjy(candidate, phot_points),
+        "excess_flux_mjy": excess_flux_mjy,
+        "has_measured_excess": has_measured_excess,
         "beam_fwhm_arcsec": 12.0,
         "centroid_offset_arcsec": min(max(0.0, centroid_offset), 600.0),
         "astrometric_sigma_arcsec": 1.0,
@@ -625,6 +630,33 @@ def _crop_2d_around_target(
     return image[y0 : y0 + side_y, x0 : x0 + side_x]
 
 
+def _extract_first_hdu_array(hdul: fits.HDUList) -> tuple[np.ndarray | None, fits.Header | None]:
+    for hdu in hdul:
+        data = getattr(hdu, "data", None)
+        if data is None:
+            continue
+        arr = np.array(data, dtype=np.float64, copy=True)
+        if arr.size == 0:
+            continue
+        return arr, hdu.header.copy()
+    return None, None
+
+
+def _read_first_fits_array(src_path: Path) -> tuple[np.ndarray | None, fits.Header | None]:
+    """Open ``src_path`` with ``memmap=True`` and copy the first image array inside the context."""
+    try:
+        with fits.open(src_path, memmap=True, decompress_in_memory=False) as hdul:
+            return _extract_first_hdu_array(hdul)
+    except (ValueError, TypeError):
+        try:
+            with fits.open(src_path, memmap=False, decompress_in_memory=False) as hdul:
+                return _extract_first_hdu_array(hdul)
+        except Exception:
+            return None, None
+    except Exception:
+        return None, None
+
+
 def _stage_cutout_fits_fz(
     src_path: Path,
     dst_path: Path,
@@ -646,23 +678,7 @@ def _stage_cutout_fits_fz(
         except Exception:
             pass
 
-    try:
-        with fits.open(src_path, memmap=False) as hdul:
-            raw_data: np.ndarray | None = None
-            raw_header: fits.Header | None = None
-            for hdu in hdul:
-                data = getattr(hdu, "data", None)
-                if data is None:
-                    continue
-                arr = np.asarray(data, dtype=np.float64)
-                if arr.size == 0:
-                    continue
-                raw_data = arr
-                raw_header = hdu.header
-                break
-    except Exception:
-        return False
-
+    raw_data, raw_header = _read_first_fits_array(src_path)
     if raw_data is None:
         return False
 
@@ -715,7 +731,7 @@ def _resolve_band_for_artifact(
     record: Mapping[str, Any],
     candidate_id: str,
 ) -> str:
-    """Map Stage 1A artifact keys into ``guardrails/cutouts.py`` 3x2 contact-sheet band names."""
+    """Map Plane A artifact keys into ``guardrails/cutouts.py`` 3x2 contact-sheet band names."""
     key = art_key.strip().lower()
     if plugin_name == "legacy_dr10":
         if key == "euclid_fits":
@@ -761,7 +777,7 @@ def _stage_candidate_cutouts(
     run_id: str,
 ) -> None:
     """Stage all multi-survey FITS/FITS.FZ cutouts into ``cand_in`` using canonical band names."""
-    staged_sources: set[Path] = set()
+    staged_sources: set[str] = set()
     staged_bands: set[str] = set()
 
     for plugin_name in SURVEY_STAGE_ORDER:
@@ -785,11 +801,33 @@ def _stage_candidate_cutouts(
             ),
         )
         for art_key, art_path in ordered_items:
-            src = Path(str(art_path))
-            if not src.is_file():
+            art_ref = str(art_path).strip()
+            if not art_ref:
                 continue
-            resolved_src = src.resolve()
-            if resolved_src in staged_sources:
+            local_src = _uri_to_local_path(art_ref)
+            if local_src.is_file():
+                resolved_src = local_src.resolve()
+                source_key = str(resolved_src)
+                if source_key in staged_sources:
+                    continue
+                band = _resolve_band_for_artifact(
+                    plugin_name, str(art_key), rec, candidate.candidate_id
+                )
+                if band in staged_bands:
+                    continue
+                dst = cand_in / f"{band}{CUTOUT_SUFFIX}"
+                if _stage_cutout_fits_fz(resolved_src, dst, band=band, candidate=candidate):
+                    staged_sources.add(source_key)
+                    staged_bands.add(band)
+                continue
+
+            if art_ref in staged_sources:
+                continue
+            try:
+                remote_exists = artifact_store.exists(art_ref)
+            except Exception:
+                remote_exists = False
+            if not remote_exists:
                 continue
             band = _resolve_band_for_artifact(
                 plugin_name, str(art_key), rec, candidate.candidate_id
@@ -797,9 +835,14 @@ def _stage_candidate_cutouts(
             if band in staged_bands:
                 continue
             dst = cand_in / f"{band}{CUTOUT_SUFFIX}"
-            if _stage_cutout_fits_fz(resolved_src, dst, band=band, candidate=candidate):
-                staged_sources.add(resolved_src)
-                staged_bands.add(band)
+            tmp_src = cand_in / f".remote_{band}.fits.tmp"
+            try:
+                tmp_src.write_bytes(artifact_store.read_bytes(art_ref))
+                if _stage_cutout_fits_fz(tmp_src, dst, band=band, candidate=candidate):
+                    staged_sources.add(art_ref)
+                    staged_bands.add(band)
+            finally:
+                tmp_src.unlink(missing_ok=True)
 
     # Preserve any pre-staged cutouts in runs/<run_id>/<cand>/raw/*.fits(.fz).
     if isinstance(artifact_store, LocalArtifactStore):
@@ -811,14 +854,15 @@ def _stage_candidate_cutouts(
                 ):
                     continue
                 resolved_src = raw_fits.resolve()
-                if resolved_src in staged_sources:
+                source_key = str(resolved_src)
+                if source_key in staged_sources:
                     continue
                 band = _strip_cutout_stem(raw_fits.name, candidate.candidate_id)
                 if not band or band in staged_bands:
                     continue
                 dst = cand_in / f"{band}{CUTOUT_SUFFIX}"
                 if _stage_cutout_fits_fz(resolved_src, dst, band=band, candidate=candidate):
-                    staged_sources.add(resolved_src)
+                    staged_sources.add(source_key)
                     staged_bands.add(band)
 
 
@@ -826,13 +870,30 @@ def _enrich_candidate_metadata(
     candidate: CandidateRecord,
     payloads_by_plugin: Mapping[str, dict[str, Any]],
 ) -> CandidateRecord:
-    """Attach compact JSON-safe vetting and NEOWISE variability summaries to ``CandidateRecord``."""
+    """Attach quad-state survey statuses, vetting, and NEOWISE summaries to ``CandidateRecord``."""
+    survey_statuses: dict[str, str] = {}
+    existing_statuses = candidate.metadata.get("survey_statuses")
+    if isinstance(existing_statuses, Mapping):
+        for key, val in existing_statuses.items():
+            s_val = val.value if isinstance(val, FetchStatus) else str(val)
+            if s_val in _VALID_FETCH_STATUSES:
+                survey_statuses[str(key)] = s_val
+    for plugin_name, payload in payloads_by_plugin.items():
+        raw_status = payload.get("status")
+        if isinstance(raw_status, FetchStatus):
+            survey_statuses[plugin_name] = raw_status.value
+        elif isinstance(raw_status, str) and raw_status in _VALID_FETCH_STATUSES:
+            survey_statuses[plugin_name] = raw_status
+
     neo_rec = _first_record(payloads_by_plugin.get("neowise"))
     vet_rec = _first_record(payloads_by_plugin.get("vetting"))
-    if not neo_rec and not vet_rec:
+    if not survey_statuses and not neo_rec and not vet_rec:
         return candidate
 
     meta = dict(candidate.metadata)
+    if survey_statuses:
+        meta["survey_statuses"] = survey_statuses
+
     if neo_rec:
         variability: dict[str, Any] = {}
         for key in (
@@ -854,6 +915,11 @@ def _enrich_candidate_metadata(
             meta["neowise_summary"] = variability
 
     if vet_rec:
+        sub_statuses = {
+            str(k): str(v)
+            for k, v in _as_dict(vet_rec.get("sub_statuses")).items()
+            if v is not None
+        }
         meta["vetting_summary"] = {
             "xray_detected": bool(vet_rec.get("xray_detected", False)),
             "simbad_main_id": vet_rec.get("simbad_main_id"),
@@ -861,6 +927,7 @@ def _enrich_candidate_metadata(
             "is_vsx_variable": bool(vet_rec.get("is_vsx_variable", False)),
             "skybot_solar_system_hit": bool(vet_rec.get("skybot_solar_system_hit", False)),
             "ads_bibcodes": list(vet_rec.get("ads_bibcodes") or []),
+            "sub_statuses": sub_statuses,
         }
 
     return candidate.model_copy(update={"metadata": meta})

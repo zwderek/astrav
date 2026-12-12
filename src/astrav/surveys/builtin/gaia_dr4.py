@@ -153,8 +153,9 @@ def compute_neighbor_ratios(
     neighbors: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
     """Compute 3/10/30 arcsec Gaia neighbor counts and neighbor-to-target G flux ratios."""
-    counts = {3: 0, 10: 0, 30: 0}
-    flux_ratios = {3: 0.0, 10: 0.0, 30: 0.0}
+    counts = {int(r): 0 for r in NEIGHBOR_RADII_ARCSEC}
+    flux_ratios = {int(r): 0.0 for r in NEIGHBOR_RADII_ARCSEC}
+    max_radius = max(NEIGHBOR_RADII_ARCSEC)
     nearest_arcsec: float | None = None
 
     for row in neighbors:
@@ -172,7 +173,7 @@ def compute_neighbor_ratios(
 
         if target_source_id is None and sep < 0.05:
             continue
-        if sep > 30.0:
+        if sep > max_radius:
             continue
 
         if nearest_arcsec is None or sep < nearest_arcsec:
@@ -186,10 +187,11 @@ def compute_neighbor_ratios(
         elif nb_mag is not None and target_g_mag is not None:
             ratio = 10.0 ** (-0.4 * (nb_mag - target_g_mag))
 
-        for radius in (3, 10, 30):
-            if sep <= float(radius):
-                counts[radius] += 1
-                flux_ratios[radius] += ratio
+        for radius in NEIGHBOR_RADII_ARCSEC:
+            if sep <= radius:
+                key = int(radius)
+                counts[key] += 1
+                flux_ratios[key] += ratio
 
     return {
         "neighbor_count_3arcsec": counts[3],

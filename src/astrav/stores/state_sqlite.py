@@ -295,9 +295,7 @@ class SqliteStateStore:
 
     def _artifact_uri(self, candidate_id: str, artifact_rel_path: str) -> str:
         rel = f"{candidate_id}/{artifact_rel_path.lstrip('/')}"
-        if isinstance(self.artifact_store, LocalArtifactStore):
-            return self.artifact_store.resolve_uri(self.run_id, rel)
-        return f"{self.run_id}/{rel}"
+        return self.artifact_store.resolve_uri(self.run_id, rel)
 
     async def get_or_run(
         self,
