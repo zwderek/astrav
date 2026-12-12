@@ -7,7 +7,7 @@ authors:
 version: 0.1.0
 date-released: "2026-12-12"
 license: Apache-2.0
-repository-code: "https://github.com/astrav-org/astrav"
+repository-code: "https://github.com/zwderek/astrav"
 abstract: >-
   Deterministic-first AI-agentic archival forensic discovery engine for astronomy.
   Enforces Two-Plane separation between Plane A network-edge archive harvesting and

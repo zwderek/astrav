@@ -18,10 +18,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/astrav-org/astrav"
-Repository = "https://github.com/astrav-org/astrav"
-Documentation = "https://astrav-org.github.io/astrav/"
-Issues = "https://github.com/astrav-org/astrav/issues"
+Homepage = "https://github.com/zwderek/astrav"
+Repository = "https://github.com/zwderek/astrav"
+Documentation = "https://zwderek.github.io/astrav/"
+Issues = "https://github.com/zwderek/astrav/issues"
 
 [project.optional-dependencies]
 # Plane B (Air-Gapped Science Sandbox & standalone guardrails) -- zero network/DB/LLM deps

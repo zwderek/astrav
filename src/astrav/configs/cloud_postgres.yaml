@@ -12,7 +12,7 @@ compute:
   duckdb_memory_limit: 4GB
   duckdb_sweep_memory_limit: 8GB
   sandbox_backend: docker_airgap
-  sandbox_image: ghcr.io/astrav-org/astrav-sandbox:dev
+  sandbox_image: ghcr.io/zwderek/astrav-sandbox:dev
   max_workers: 4
 
 agents:

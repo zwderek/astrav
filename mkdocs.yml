@@ -1,9 +1,9 @@
 # mkdocs.yml — Standard documentation config compatible with Zensical (>=0.1.0) and mkdocs-material
 site_name: Project ASTRA-V
 site_description: Deterministic-First AI-Agentic Archival Forensic Discovery Engine for Astronomy
-site_url: https://astrav-org.github.io/astrav/
-repo_url: https://github.com/astrav-org/astrav
-repo_name: astrav-org/astrav
+site_url: https://zwderek.github.io/astrav/
+repo_url: https://github.com/zwderek/astrav
+repo_name: zwderek/astrav
 docs_dir: docs
 
 theme:
