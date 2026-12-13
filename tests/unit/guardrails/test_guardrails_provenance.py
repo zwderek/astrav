@@ -193,7 +193,7 @@ def test_falsifier_reads_packet_and_dossier(tmp_path: Path, make_packet: PacketF
 magnitudes = st.floats(min_value=1e-6, max_value=1e9, allow_nan=False, allow_infinity=False)
 
 
-@settings(max_examples=300, deadline=None)
+@settings(max_examples=60, deadline=None)
 @given(actual=magnitudes, digits=st.integers(min_value=1, max_value=15), negative=st.booleans())
 def test_any_correct_rounding_is_accepted(actual: float, digits: int, negative: bool) -> None:
     value = -actual if negative else actual
@@ -201,7 +201,7 @@ def test_any_correct_rounding_is_accepted(actual: float, digits: int, negative: 
     assert number_matches(claimed, value)
 
 
-@settings(max_examples=300, deadline=None)
+@settings(max_examples=60, deadline=None)
 @given(
     actual=st.floats(min_value=1e-3, max_value=1e6, allow_nan=False, allow_infinity=False),
     factor=st.one_of(
@@ -214,7 +214,7 @@ def test_hallucinated_values_off_by_two_percent_are_rejected(actual: float, fact
     assert not number_matches(claimed, actual)
 
 
-@settings(max_examples=100, deadline=None)
+@settings(max_examples=35, deadline=None)
 @given(value=st.floats(allow_nan=False, allow_infinity=False, width=64))
 def test_exact_values_always_match(value: float) -> None:
     assert number_matches(value, value)

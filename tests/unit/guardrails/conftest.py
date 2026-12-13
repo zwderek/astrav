@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from guardrails_testkit import REPO_ROOT, SMOKE_DIR, PacketFactory
@@ -14,6 +19,40 @@ from astrav.core.schemas import CandidateRecord, EvidencePacket, FalsifierOutput
 def smoke_dir() -> Path:
     assert SMOKE_DIR.is_dir(), f"missing fixture directory {SMOKE_DIR}"
     return SMOKE_DIR
+
+
+@pytest.fixture(scope="session")
+def plane_b_subprocess_report(
+    smoke_dir: Path, tmp_path_factory: pytest.TempPathFactory
+) -> dict[str, Any]:
+    """Run one clean Plane B subprocess to verify both air-gap imports and CLI parity."""
+    out_dir = tmp_path_factory.mktemp("plane_b_subproc")
+    code = (
+        "import io, json, sys\n"
+        "from contextlib import redirect_stdout\n"
+        "import astrav.guardrails.cli as cli, astrav.guardrails.registry\n"
+        "roots = sorted({m.split('.', 1)[0] for m in sys.modules})\n"
+        "pyplot = 'matplotlib.pyplot' in sys.modules\n"
+        "astrav_mods = sorted(m for m in sys.modules if m.startswith('astrav.'))\n"
+        "buf = io.StringIO()\n"
+        "with redirect_stdout(buf):\n"
+        "    rc = cli.main(['run-batch', sys.argv[1], sys.argv[2], '--no-contact-sheets'])\n"
+        "summary = json.loads(buf.getvalue().strip()) if rc == 0 else {}\n"
+        "print(json.dumps({'roots': roots, 'pyplot': pyplot, 'astrav': astrav_mods,"
+        " 'returncode': rc, 'summary': summary}))\n"
+    )
+    env = {**os.environ, "PYTHONHASHSEED": "12345"}
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(smoke_dir / "batch.json"), str(out_dir)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+        timeout=300,
+    )
+    report: dict[str, Any] = json.loads(proc.stdout.strip().splitlines()[-1])
+    report["out_dir"] = out_dir
+    return report
 
 
 @pytest.fixture(scope="session")

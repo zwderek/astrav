@@ -21,7 +21,9 @@ from astrav.guardrails.sed import (
     GridBicSedFalsifier,
     PhotometryPoint,
     SedInput,
+    compare_sed_models,
     fit_sed_grid_bic,
+    hotdog_shape,
     planck_shape,
 )
 
@@ -163,3 +165,106 @@ def test_fit_is_flux_scale_invariant(scale: float) -> None:
     assert a.passed == b.passed
     assert a.metrics["best_t_dust_k"] == b.metrics["best_t_dust_k"]
     assert a.metrics["delta_bic"] == pytest.approx(b.metrics["delta_bic"], rel=1e-6, abs=1e-6)
+
+
+def test_compare_sed_models_distinguishes_photosphere_disk_hotdog_and_binary() -> None:
+    # 1. Pure photosphere.
+    phot_comp = compare_sed_models(
+        SedInput(candidate_id="phot", photometry=synthetic_photometry(5800.0))
+    )
+    assert phot_comp.best_model == "Photosphere"
+
+    # 2. Star + 300 K disk.
+    disk_pts = synthetic_photometry(5200.0, t_dust_k=300.0, w4_dust_mjy=6.0)
+    disk_comp = compare_sed_models(SedInput(candidate_id="disk", photometry=disk_pts))
+    assert disk_comp.best_model == "Star+Disk"
+    assert disk_comp.delta_bic_disk_vs_photosphere > 50.0
+    assert disk_comp.delta_bic_disk_vs_hotdog > 0.0
+    assert disk_comp.delta_bic_disk_vs_binary > 0.0
+    assert abs(disk_comp.star_disk.params["t_disk_k"] - 300.0) < 15.0
+
+    # 3. Star + obscured Hot DOG (broad power-law MIR continuum across W2/W3/W4).
+    base_star = synthetic_photometry(5800.0, ks_mjy=25.0, rel_err=0.02)
+    lams = np.array([float(p["wavelength_um"]) for p in base_star], dtype=np.float64)
+    hd_excess = 30.0 * hotdog_shape(lams, alpha=1.8, lambda_c_um=2.6)
+    hd_pts = [
+        {
+            **p,
+            "flux_mjy": float(p["flux_mjy"]) + float(hd_excess[idx]),
+            "flux_err_mjy": 0.015 * (float(p["flux_mjy"]) + float(hd_excess[idx])) + 0.005,
+        }
+        for idx, p in enumerate(base_star)
+    ]
+    hd_comp = compare_sed_models(SedInput(candidate_id="hotdog", photometry=hd_pts))
+    assert hd_comp.best_model == "Star+HotDOG"
+    assert hd_comp.delta_bic_disk_vs_hotdog < -10.0
+
+    # 4. Star + cool M-dwarf binary (6500 K primary + 2400 K companion).
+    bin_base = synthetic_photometry(6500.0, ks_mjy=30.0, rel_err=0.015)
+    comp_flux = 15.0 * planck_shape(lams, 2400.0) / float(planck_shape(2.159, 2400.0))
+    bin_pts = [
+        {
+            **p,
+            "flux_mjy": float(p["flux_mjy"]) + float(comp_flux[idx]),
+            "flux_err_mjy": 0.015 * (float(p["flux_mjy"]) + float(comp_flux[idx])) + 0.005,
+        }
+        for idx, p in enumerate(bin_base)
+    ]
+    bin_comp = compare_sed_models(SedInput(candidate_id="binary", photometry=bin_pts))
+    assert bin_comp.best_model == "Star+Binary"
+    assert bin_comp.delta_bic_disk_vs_binary < 0.0
+    assert 1800.0 <= bin_comp.star_binary.params["t_companion_k"] <= 3000.0
+
+    # Opt-in compare_mimic_models flags Hot DOG / Binary mimics via GridBicSedFalsifier.
+    hd_out = fit_sed_grid_bic(
+        SedInput(candidate_id="hotdog", photometry=hd_pts, compare_mimic_models=True)
+    )
+    assert "BEST_SED_MODEL_STAR_HOTDOG" in hd_out.flags
+    assert "SED_MIMIC_HOTDOG" in hd_out.flags
+    assert hd_out.triggered_mimic is True
+    assert hd_out.passed is False
+    assert "bic_star_hotdog" in hd_out.metrics
+    assert "bic_star_disk" in hd_out.metrics
+    assert "bic_star_binary" in hd_out.metrics
+
+    bin_out = fit_sed_grid_bic(
+        SedInput(candidate_id="binary", photometry=bin_pts, compare_mimic_models=True)
+    )
+    assert "BEST_SED_MODEL_STAR_BINARY" in bin_out.flags
+    assert "SED_MIMIC_BINARY" in bin_out.flags
+    assert bin_out.triggered_mimic is True
+    assert bin_out.passed is False
+
+
+def test_photometry_point_accepts_ab_and_vega_magnitudes(tmp_path: Path) -> None:
+    pt_ab = PhotometryPoint.model_validate(
+        {
+            "band": "DECAM_R",
+            "wavelength_um": 0.64,
+            "mag": 12.0,
+            "mag_err": 0.05,
+            "mag_system": "AB",
+        }
+    )
+    pt_vega = PhotometryPoint.model_validate(
+        {
+            "band": "WISE_W4",
+            "wavelength_um": 22.194,
+            "mag": 8.0,
+            "mag_err": 0.05,
+            "mag_system": "Vega",
+        }
+    )
+    assert pt_ab.flux_mjy == pytest.approx(3.631e6 * 10.0 ** (-0.4 * 12.0), rel=1e-9)
+    assert pt_vega.flux_mjy == pytest.approx(3.631e6 * 10.0 ** (-0.4 * (8.0 + 6.620)), rel=1e-9)
+
+    cand = CandidateRecord(candidate_id="mag_star", ra_deg=10.0, dec_deg=20.0)
+    pts = synthetic_photometry(5200.0, t_dust_k=300.0, w4_dust_mjy=5.0)
+    (tmp_path / "photometry.json").write_text(
+        json.dumps({"compare_mimic_models": True, "photometry": pts}),
+        encoding="utf-8",
+    )
+    out = GridBicSedFalsifier().run(cand, tmp_path)
+    assert out.passed is True
+    assert "BEST_SED_MODEL_STAR_DISK" in out.flags
+    assert "bic_star_disk" in out.metrics

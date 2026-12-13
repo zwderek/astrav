@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import shutil
-import subprocess
-import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from astropy.io import fits
@@ -33,7 +31,9 @@ def batch_runs(smoke_dir: Path, tmp_path_factory: pytest.TempPathFactory) -> tup
     out_a = tmp_path_factory.mktemp("run_a")
     out_b = tmp_path_factory.mktemp("run_b")
     assert main(["run-batch", str(smoke_dir / "batch.json"), str(out_a)]) == 0
-    assert main(["run-batch", str(smoke_dir / "batch.json"), str(out_b)]) == 0
+    assert (
+        main(["run-batch", str(smoke_dir / "batch.json"), str(out_b), "--no-contact-sheets"]) == 0
+    )
     return out_a, out_b
 
 
@@ -80,10 +80,13 @@ def test_run_batch_writes_expected_layout(batch_runs: tuple[Path, Path]) -> None
 
 def test_run_batch_is_byte_deterministic(batch_runs: tuple[Path, Path]) -> None:
     out_a, out_b = batch_runs
-    sums_a = (out_a / "SHA256SUMS").read_bytes()
-    assert sums_a == (out_b / "SHA256SUMS").read_bytes()
+    sums_a = parse_sha256sums((out_a / "SHA256SUMS").read_text(encoding="utf-8"))
+    sums_b = parse_sha256sums((out_b / "SHA256SUMS").read_text(encoding="utf-8"))
     assert (out_a / "metrics.json").read_bytes() == (out_b / "metrics.json").read_bytes()
-    for rel_path, digest in parse_sha256sums(sums_a.decode("utf-8")).items():
+    assert (out_a / "result.json").read_bytes() == (out_b / "result.json").read_bytes()
+    for rel_path, digest in sums_b.items():
+        assert sums_a[rel_path] == digest
+    for rel_path, digest in sums_a.items():
         assert sha256_file(out_a / rel_path) == digest
 
 
@@ -131,31 +134,16 @@ def test_smoke_verdicts(batch_runs: tuple[Path, Path]) -> None:
 
 
 def test_process_level_sha256_parity(
-    smoke_dir: Path, batch_runs: tuple[Path, Path], tmp_path: Path
+    batch_runs: tuple[Path, Path], plane_b_subprocess_report: dict[str, Any]
 ) -> None:
     out_ref, _ = batch_runs
-    out = tmp_path / "subprocess_out"
-    env = {**os.environ, "PYTHONHASHSEED": "12345"}
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "astrav.guardrails.cli",
-            "run-batch",
-            str(smoke_dir / "batch.json"),
-            str(out),
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-        timeout=300,
-    )
-    assert proc.returncode == 0, proc.stderr
-    summary = json.loads(proc.stdout)
+    assert plane_b_subprocess_report["returncode"] == 0
+    summary = plane_b_subprocess_report["summary"]
+    out = Path(plane_b_subprocess_report["out_dir"])
     assert summary["n_candidates"] == 3
     assert summary["metrics_sha256"] == sha256_file(out_ref / "metrics.json")
-    assert (out / "SHA256SUMS").read_bytes() == (out_ref / "SHA256SUMS").read_bytes()
+    assert (out / "metrics.json").read_bytes() == (out_ref / "metrics.json").read_bytes()
+    assert (out / "result.json").read_bytes() == (out_ref / "result.json").read_bytes()
 
 
 def test_relocated_fixture_gives_identical_metrics(
@@ -245,3 +233,50 @@ def test_check_ast_and_list_tools(tmp_path: Path, capsys: pytest.CaptureFixture[
     listing = json.loads(capsys.readouterr().out)
     assert "sed_grid_bic" in listing
     assert all(entry["network_required"] is False for entry in listing.values())
+
+
+def test_run_batch_consumes_astrometry_and_preserves_survey_statuses(
+    smoke_dir: Path, tmp_path: Path
+) -> None:
+    moved = tmp_path / "inputs"
+    shutil.copytree(smoke_dir, moved)
+    (moved / "star_b" / "astrometry.json").write_text(
+        json.dumps(
+            {
+                "epoch_jyear": 2016.0,
+                "target_epoch_jyear": 2024.0,
+                "pmra_mas_yr": 50.0,
+                "pmdec_mas_yr": -25.0,
+                "parallax_mas": 1.2,
+                "parallax_error_mas": 0.4,
+            }
+        ),
+        encoding="utf-8",
+    )
+    raw_batch = json.loads((moved / "batch.json").read_text(encoding="utf-8"))
+    for cand in raw_batch["candidates"]:
+        if cand["candidate_id"] == "star_b":
+            cand["metadata"]["survey_statuses"] = {
+                "gaia_dr4": "OK",
+                "neowise": "OK",
+                "radio_cutout": "EMPTY_VERIFIED",
+                "vetting": "TIMEOUT_UNVERIFIED",
+            }
+    (moved / "batch.json").write_text(json.dumps(raw_batch), encoding="utf-8")
+
+    out_dir = tmp_path / "out"
+    run_batch(moved / "batch.json", out_dir, contact_sheets=False)
+    pkt = EvidencePacket.model_validate_json(
+        (out_dir / "evidence_packets" / "star_b.json").read_bytes()
+    )
+    assert pkt.metrics["astrometry.parallax_snr"] == pytest.approx(3.0)
+    assert pkt.metrics["astrometry.used_bailer_jones_prior"] == 1.0
+    assert pkt.metrics["astrometry.distance_pc"] > 0.0
+    assert pkt.metrics["astrometry.epoch_separation_arcsec"] > 0.4
+    assert "astrometry:LOW_PARALLAX_SNR_BAILER_JONES_PRIOR" in pkt.flags
+    assert pkt.survey_statuses == {
+        "gaia_dr4": "OK",
+        "neowise": "OK",
+        "radio_cutout": "EMPTY_VERIFIED",
+        "vetting": "TIMEOUT_UNVERIFIED",
+    }

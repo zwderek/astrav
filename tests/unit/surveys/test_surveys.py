@@ -128,7 +128,13 @@ async def test_gaia_dr4_obmt_nanosecond_guard_and_dr3_neighbourhood(tmp_path: Pa
         dec_deg=54.3,
         gaia_source_id=123456789012345678,
     )
-    plugin = GaiaDr4SurveyPlugin(datamodel=DATAMODEL_GAIA, maxrec=100)
+    plugin = GaiaDr4SurveyPlugin(
+        datamodel=DATAMODEL_GAIA,
+        maxrec=100,
+        auto_authenticate=False,
+        fetch_neighbors=False,
+        fetch_nss=False,
+    )
     adql = plugin.build_adql(cand)
     assert DR3_NEIGHBOURHOOD_TABLE in adql
     assert "123456789012345678" in adql
@@ -215,6 +221,152 @@ async def test_tap_error_and_unknown_format_never_empty_verified(tmp_path: Path)
     assert r_err.status == FetchStatus.TIMEOUT_UNVERIFIED
     assert r_xml.status == FetchStatus.TIMEOUT_UNVERIFIED
     assert r_txt.status == FetchStatus.TIMEOUT_UNVERIFIED
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_http_400_tap_votable_fallback_and_non_retryable_status_no_crash(
+    tmp_path: Path,
+) -> None:
+    """HTTP 400 on JSON TAP falls back to VOTable; HTTP 500/404 never raises uncaught."""
+    endpoint = "https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/argus/sync"
+    votable_ok = (
+        '<VOTABLE><RESOURCE type="results">'
+        '<INFO name="QUERY_STATUS" value="OK"/>'
+        '<TABLE><FIELD name="obs_publisher_did"/>'
+        "<DATA><TABLEDATA><TR><TD>ivo://cadc/vlass1</TD></TR></TABLEDATA></DATA>"
+        "</TABLE></RESOURCE></VOTABLE>"
+    )
+    with respx.mock(assert_all_called=True) as router:
+        router.post(endpoint).mock(
+            side_effect=[
+                httpx.Response(400, text="Unsupported FORMAT=json"),
+                httpx.Response(200, text=votable_ok, headers={"content-type": "text/xml"}),
+                httpx.Response(500, text="Internal Server Error"),
+            ]
+        )
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache",
+                max_retries=0,
+            )
+            ok = await client.query_tap(
+                "vlass",
+                "ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca",
+                endpoint,
+                "SELECT 1",
+                candidate_id="c1",
+                maxrec=5,
+            )
+            err500 = await client.query_tap(
+                "vlass",
+                "ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca",
+                endpoint,
+                "SELECT 2",
+                candidate_id="c2",
+                maxrec=5,
+            )
+
+    assert ok.status == FetchStatus.OK
+    assert ok.records == [{"obs_publisher_did": "ivo://cadc/vlass1"}]
+    assert err500.status == FetchStatus.TIMEOUT_UNVERIFIED
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_http_4xx_maps_to_client_error_across_transports_and_fits_helpers(
+    tmp_path: Path,
+) -> None:
+    """Non-retryable HTTP 4xx maps to CLIENT_ERROR across TAP/Gator/SCS/JSON/bytes."""
+    import gzip
+    from io import BytesIO
+
+    import numpy as np
+    from astropy.io import fits
+
+    from astrav.surveys.http_archive import fits_has_finite_pixels, has_fits_magic
+
+    buf_ok = BytesIO()
+    fits.PrimaryHDU(data=np.ones((4, 4), dtype=np.float32)).writeto(buf_ok)
+    fits_ok_bytes = buf_ok.getvalue()
+    fits_gz_bytes = gzip.compress(fits_ok_bytes)
+
+    buf_nan = BytesIO()
+    fits.PrimaryHDU(data=np.full((4, 4), np.nan, dtype=np.float32)).writeto(buf_nan)
+    fits_nan_bytes = buf_nan.getvalue()
+
+    assert has_fits_magic(fits_ok_bytes) is True
+    assert has_fits_magic(fits_gz_bytes) is True
+    assert has_fits_magic(b"<!doctype html><html>error</html>") is False
+    assert has_fits_magic(b"\x1f\x8bcorrupt") is False
+    assert fits_has_finite_pixels(fits_ok_bytes) is True
+    assert fits_has_finite_pixels(fits_gz_bytes) is True
+    assert fits_has_finite_pixels(fits_nan_bytes) is False
+    assert fits_has_finite_pixels(b"<html>not fits</html>") is False
+
+    # Scaled uint16 (BZERO/BSCALE) FITS on disk must pass memmap fallback cleanly.
+    uint16_path = tmp_path / "scaled_uint16.fits"
+    fits.PrimaryHDU(data=np.arange(64 * 64, dtype=np.uint16).reshape(64, 64)).writeto(uint16_path)
+    assert has_fits_magic(uint16_path) is True
+    assert fits_has_finite_pixels(uint16_path) is True
+
+    # Gzipped FITS with a long filename header (> 64 bytes before deflate stream) cached as .bin.
+    long_gz_path = tmp_path / "cached_long_header.bin"
+    long_name = "euclid_dr1_vis_cutout_" + ("x" * 80) + ".fits"
+    with (
+        long_gz_path.open("wb") as raw_out,
+        gzip.GzipFile(filename=long_name, mode="wb", fileobj=raw_out) as gz_out,
+    ):
+        gz_out.write(fits_ok_bytes)
+    assert has_fits_magic(long_gz_path) is True
+    assert fits_has_finite_pixels(long_gz_path) is True
+
+    tap_url = "https://example.org/tap/sync"
+    gator_url = "https://example.org/gator"
+    scs_url = "https://example.org/scs"
+    json_url = "https://example.org/api/query"
+    cut_url = "https://example.org/cutout.fits"
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(tap_url).mock(return_value=httpx.Response(403, text="Forbidden"))
+        router.get(gator_url).mock(return_value=httpx.Response(400, text="Bad catalog"))
+        router.get(scs_url).mock(return_value=httpx.Response(404, text="Not found"))
+        router.get(json_url).mock(return_value=httpx.Response(422, text="Bad param"))
+        router.get(cut_url).mock(return_value=httpx.Response(404, text="Missing cutout"))
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache",
+                max_retries=0,
+            )
+            r_tap = await client.query_tap(
+                "t", "example.org", tap_url, "SELECT 1", candidate_id="c1", maxrec=5
+            )
+            r_gator = await client.query_gator(
+                "g", "example.org", gator_url, {"catalog": "bad"}, candidate_id="c1", maxrec=5
+            )
+            r_scs = await client.query_scs(
+                "s", "example.org", scs_url, {"RA": "1"}, candidate_id="c1", maxrec=5
+            )
+            r_json = await client.fetch_json(
+                "j", "example.org", json_url, candidate_id="c1", params={"q": "x"}
+            )
+            r_cut = await client.fetch_cutout(
+                "c",
+                "example.org",
+                cut_url,
+                candidate_id="c1",
+                artifact_name="c1.fits",
+                require_fits=True,
+            )
+
+    assert r_tap.status == FetchStatus.CLIENT_ERROR
+    assert r_gator.status == FetchStatus.CLIENT_ERROR
+    assert r_scs.status == FetchStatus.CLIENT_ERROR
+    assert r_json.status == FetchStatus.CLIENT_ERROR
+    assert r_cut.status == FetchStatus.CLIENT_ERROR
+    assert r_cut.artifacts == {}
 
 
 @pytest.mark.unit

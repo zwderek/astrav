@@ -119,6 +119,10 @@ class FsspecS3ArtifactStore:
         clean = rel_path.lstrip("/")
         return f"{self.base_uri}/{run_id}/{clean}"
 
+    def resolve_uri(self, run_id: str, rel_path: str) -> str:
+        """Return the ``s3://`` or fsspec URI for a run-relative artifact path."""
+        return self._uri(run_id, rel_path)
+
     def write_bytes(self, run_id: str, rel_path: str, data: bytes) -> str:
         uri = self._uri(run_id, rel_path)
         with self._open(uri, "wb") as handle:

@@ -67,21 +67,32 @@ def _build_sandbox_runner(
             return ApptainerHpcSandboxRunner(sif_path or Path(settings.compute.sandbox_image))
 
 
+def _build_local_rate_lease(settings: AstraSettings) -> InProcessRateLimitLease:
+    return InProcessRateLimitLease(
+        host_limits={
+            "gea.esac.esa.int": (settings.surveys.gaia_max_concurrent_jobs, 3.0),
+            "irsa.ipac.caltech.edu": (12, 15.0),
+            "www.legacysurvey.org": (12, 15.0),
+        },
+        default_slots=32,
+        default_rate_per_s=30.0,
+    )
+
+
 def build_survey_client(
     settings: AstraSettings,
     *,
     rate_limit_lease: RateLimitLease | None = None,
 ) -> SurveyClient:
     """Construct a settings-backed ``SurveyClient`` honoring cache, retry, and lease settings."""
-    lease = rate_limit_lease or InProcessRateLimitLease(
-        host_limits={"gea.esac.esa.int": (settings.surveys.gaia_max_concurrent_jobs, 2.0)}
-    )
+    lease = rate_limit_lease or _build_local_rate_lease(settings)
     return SurveyClient(
         rate_limit_lease=lease,
         cache_dir=settings.storage.cache_dir,
         cache_max_bytes=int(settings.storage.cache_max_gb * (1024**3)),
         timeout_s=settings.surveys.timeout_s,
         max_retries=settings.surveys.max_retries,
+        max_concurrent_jobs_per_host=32,
     )
 
 
@@ -111,9 +122,7 @@ def build_runtime(
             if initialize_store:
                 sqlite_store.initialize()
             state_store = sqlite_store
-            lease = InProcessRateLimitLease(
-                host_limits={"gea.esac.esa.int": (settings.surveys.gaia_max_concurrent_jobs, 2.0)}
-            )
+            lease = _build_local_rate_lease(settings)
             cost_ledger = CostLedger(
                 sqlite_store.connection,
                 daily_budget_usd=settings.agents.daily_budget_usd,
@@ -142,7 +151,7 @@ def build_runtime(
             if initialize_store:
                 slurm_store.initialize()
             state_store = slurm_store
-            lease = InProcessRateLimitLease()
+            lease = _build_local_rate_lease(settings)
             cost_ledger = InMemoryCostLedger(daily_budget_usd=settings.agents.daily_budget_usd)
 
     survey_client = build_survey_client(settings, rate_limit_lease=lease)

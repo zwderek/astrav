@@ -21,7 +21,7 @@ import argparse
 import json
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,8 +37,22 @@ from astrav.core.schemas import (
     SandboxBatchRequest,
     SandboxBatchResult,
 )
-from astrav.guardrails import CONTACT_SHEETS_DIR, METRICS_FILE, PACKETS_DIR, RESULT_FILE
+from astrav.guardrails import (
+    ASTROMETRY_FILE,
+    CONTACT_SHEETS_DIR,
+    METRICS_FILE,
+    PACKETS_DIR,
+    PHOTOMETRY_FILE,
+    RESULT_FILE,
+)
 from astrav.guardrails.ast_guard import check_source
+from astrav.guardrails.astrometry import (
+    BailerJonesInput,
+    EpochPropagationInput,
+    estimate_distance_bailer_jones,
+    load_astrometry,
+    propagate_epoch,
+)
 from astrav.guardrails.canonical import (
     canonical_json,
     canonical_metrics,
@@ -126,6 +140,103 @@ def _canonical_output(output: FalsifierOutput) -> FalsifierOutput:
     )
 
 
+_VALID_FETCH_STATUSES: frozenset[str] = frozenset(s.value for s in FetchStatus)
+
+
+def _resolve_survey_statuses(candidate: CandidateRecord, cand_dir: Path) -> dict[str, FetchStatus]:
+    """Preserve quad-state ``survey_statuses`` from candidate metadata when provided."""
+    raw = candidate.metadata.get("survey_statuses")
+    if isinstance(raw, Mapping):
+        parsed: dict[str, FetchStatus] = {}
+        for key in sorted(raw):
+            val = raw[key]
+            if isinstance(val, FetchStatus):
+                parsed[str(key)] = val
+            elif isinstance(val, str) and val in _VALID_FETCH_STATUSES:
+                parsed[str(key)] = FetchStatus(val)
+        if parsed:
+            return parsed
+    return {band_name(p): FetchStatus.OK for p in find_cutouts(cand_dir)}
+
+
+def _evaluate_astrometry(
+    candidate: CandidateRecord, cand_dir: Path
+) -> tuple[dict[str, float], list[str]]:
+    """Consume optional ``astrometry.json`` for Bailer-Jones distance and epoch propagation."""
+    if not (cand_dir / ASTROMETRY_FILE).is_file():
+        return {}, []
+    try:
+        payload = load_astrometry(cand_dir)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValidationError):
+        return {}, ["astrometry:INVALID_ASTROMETRY"]
+    if payload is None:
+        return {}, []
+
+    metrics: dict[str, float] = {}
+    flags: list[str] = []
+    distance_pc: float | None = None
+
+    if payload.parallax_mas is not None and payload.parallax_error_mas is not None:
+        est = estimate_distance_bailer_jones(
+            BailerJonesInput(
+                parallax_mas=payload.parallax_mas,
+                parallax_error_mas=payload.parallax_error_mas,
+                parallax_zp_mas=payload.parallax_zp_mas,
+                length_scale_pc=payload.bailer_jones_length_scale_pc,
+                r_med_geo_pc=payload.r_med_geo_pc,
+                r_lo_geo_pc=payload.r_lo_geo_pc,
+                r_hi_geo_pc=payload.r_hi_geo_pc,
+                r_med_photogeo_pc=payload.r_med_photogeo_pc,
+                r_lo_photogeo_pc=payload.r_lo_photogeo_pc,
+                r_hi_photogeo_pc=payload.r_hi_photogeo_pc,
+            )
+        )
+        distance_pc = est.distance_pc
+        metrics.update(
+            {
+                "astrometry.distance_pc": est.distance_pc,
+                "astrometry.distance_mode_pc": est.distance_mode_pc,
+                "astrometry.distance_lo_pc": est.distance_lo_pc,
+                "astrometry.distance_hi_pc": est.distance_hi_pc,
+                "astrometry.parallax_corrected_mas": est.parallax_corrected_mas,
+                "astrometry.parallax_snr": est.parallax_snr,
+                "astrometry.used_bailer_jones_prior": 1.0 if est.used_bailer_jones_prior else 0.0,
+            }
+        )
+        flags.extend(f"astrometry:{flag}" for flag in est.flags)
+
+    if payload.target_epoch_jyear is not None:
+        prop = propagate_epoch(
+            EpochPropagationInput(
+                ra_deg=candidate.ra_deg,
+                dec_deg=candidate.dec_deg,
+                epoch_jyear=payload.epoch_jyear,
+                target_epoch_jyear=payload.target_epoch_jyear,
+                pmra_mas_yr=(
+                    payload.pmra_mas_yr
+                    if payload.pmra_mas_yr is not None
+                    else (candidate.pmra_mas_yr or 0.0)
+                ),
+                pmdec_mas_yr=(
+                    payload.pmdec_mas_yr
+                    if payload.pmdec_mas_yr is not None
+                    else (candidate.pmdec_mas_yr or 0.0)
+                ),
+                distance_pc=distance_pc,
+                radial_velocity_km_s=payload.radial_velocity_km_s,
+            )
+        )
+        metrics.update(
+            {
+                "astrometry.propagated_ra_deg": prop.ra_deg,
+                "astrometry.propagated_dec_deg": prop.dec_deg,
+                "astrometry.epoch_separation_arcsec": prop.separation_arcsec,
+            }
+        )
+
+    return metrics, flags
+
+
 def _evaluate_candidate(
     request: SandboxBatchRequest,
     candidate: CandidateRecord,
@@ -138,8 +249,11 @@ def _evaluate_candidate(
     for result in results:
         flat.update({f"{result.falsifier_name}.{k}": v for k, v in result.metrics.items()})
         flags.update(f"{result.falsifier_name}:{flag}" for flag in result.flags)
+    astro_metrics, astro_flags = _evaluate_astrometry(candidate, cand_dir)
+    flat.update(astro_metrics)
+    flags.update(astro_flags)
     manifest_sha, uris = _artifact_manifest(cand_dir)
-    statuses = {band_name(p): FetchStatus.OK for p in find_cutouts(cand_dir)}
+    statuses = _resolve_survey_statuses(candidate, cand_dir)
     metrics = canonical_metrics(flat)
     return EvidencePacket(
         candidate=candidate,
@@ -178,6 +292,20 @@ def _metrics_payload(
         "n_candidates": len(packets),
         "candidates": candidates,
     }
+
+
+def _load_sed_points_for_sheet(cand_dir: Path) -> list[dict[str, object]] | None:
+    path = cand_dir / PHOTOMETRY_FILE
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    points = raw.get("photometry") if isinstance(raw, dict) else raw
+    if not isinstance(points, list):
+        return None
+    return [pt for pt in points if isinstance(pt, dict)]
 
 
 def run_batch(
@@ -221,11 +349,13 @@ def run_batch(
             packet.model_dump(mode="json"),
         )
         cutout_paths = find_cutouts(cand_dir)
-        if contact_sheets and cutout_paths:
+        sed_points = _load_sed_points_for_sheet(cand_dir)
+        if contact_sheets and (cutout_paths or sed_points):
             render_contact_sheet(
                 {band_name(p): load_cutout(p) for p in cutout_paths},
                 output_dir / CONTACT_SHEETS_DIR / f"{candidate.candidate_id}.png",
                 title=candidate.candidate_id,
+                sed_points=sed_points,
             )
 
     names = [plugin.name for plugin in plugins]

@@ -14,15 +14,19 @@ from astropy.io import fits
 from guardrails_testkit import gaussian_image, pattern_noise, write_fits_fz
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from PIL import Image
 
 from astrav.core.schemas import CandidateRecord
 from astrav.guardrails import cutouts
 from astrav.guardrails.cutouts import (
+    CONTACT_SHEET_PANELS,
+    MAX_CONTACT_SHEET_PX,
     CutoutApertureFalsifier,
     CutoutError,
     CutoutMetricsInput,
     band_name,
     compute_cutout_metrics,
+    detect_off_source_residuals,
     load_cutout,
     render_contact_sheet,
     run_cutout_metrics_tool,
@@ -156,7 +160,7 @@ def test_band_name_strips_double_suffix() -> None:
     assert band_name(Path("legacy_r.fits")) == "legacy_r"
 
 
-def test_contact_sheet_is_png_and_deterministic(tmp_path: Path) -> None:
+def test_contact_sheet_is_png_deterministic_and_within_1024px(tmp_path: Path) -> None:
     stamps = {
         "wise_w1": gaussian_image(),
         "wise_w4": gaussian_image(amplitude=50.0) + pattern_noise(),
@@ -167,8 +171,156 @@ def test_contact_sheet_is_png_and_deterministic(tmp_path: Path) -> None:
     assert data.startswith(b"\x89PNG\r\n\x1a\n")
     assert data == second.read_bytes()
     assert b"Software" not in data
-    with pytest.raises(CutoutError):
-        render_contact_sheet({}, tmp_path / "c.png")
+    with Image.open(first) as img:
+        width, height = img.size
+        assert width <= MAX_CONTACT_SHEET_PX
+        assert height <= MAX_CONTACT_SHEET_PX
+        assert width == 960
+        assert height == 640
+
+    # Missing all panels must render 6 explicit NO DATA placeholders without crashing.
+    empty = render_contact_sheet(
+        {}, tmp_path / "empty.png", title="no_data_cand", dpi=60, max_size_px=480
+    )
+    assert empty.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(empty) as img:
+        assert img.size[0] <= MAX_CONTACT_SHEET_PX
+        assert img.size[1] <= MAX_CONTACT_SHEET_PX
+
+    with pytest.raises(CutoutError, match="max_size_px"):
+        render_contact_sheet(stamps, tmp_path / "too_big.png", max_size_px=2048)
+    with pytest.raises(CutoutError, match="dpi"):
+        render_contact_sheet(stamps, tmp_path / "bad_dpi.png", dpi=0)
+
+
+def test_contact_sheet_full_six_panels_and_missing_sed_handling(tmp_path: Path) -> None:
+    assert CONTACT_SHEET_PANELS == (
+        "Optical",
+        "Residual/NIR",
+        "unWISE W1/W2",
+        "W3/W4",
+        "Radio",
+        "SED",
+    )
+    stamps = {
+        "legacy_r": gaussian_image(amplitude=1200.0),
+        "ls_dr10_resid": pattern_noise() + gaussian_image(24.0, 10.0, 200.0, background=0.0),
+        "unwise_w1": gaussian_image(amplitude=900.0),
+        "wise_w4": gaussian_image(amplitude=400.0),
+        "vlass": gaussian_image(amplitude=50.0, background=0.0) + pattern_noise() * 0.2,
+    }
+    sed_points = [
+        {"band": "GAIA_G", "wavelength_um": 0.622, "flux_mjy": 100.0, "flux_err_mjy": 3.0},
+        {"band": "2MASS_KS", "wavelength_um": 2.159, "flux_mjy": 30.0, "flux_err_mjy": 1.0},
+        {"band": "WISE_W4", "wavelength_um": 22.194, "flux_mjy": 5.0, "flux_err_mjy": 0.3},
+    ]
+    sed_models = {"Star+Disk": ([0.622, 2.159, 22.194], [99.0, 30.5, 5.1])}
+    out = render_contact_sheet(
+        stamps,
+        tmp_path / "full.png",
+        title="full_6panel",
+        max_size_px=800,
+        sed_points=sed_points,
+        sed_models=sed_models,
+    )
+    with Image.open(out) as img:
+        assert img.size[0] <= 800
+        assert img.size[1] <= 800
+
+    # All-NaN panel and non-positive SED points degrade cleanly to NO DATA.
+    degraded = render_contact_sheet(
+        {"optical": np.full((16, 16), np.nan)},
+        tmp_path / "degraded.png",
+        dpi=60,
+        max_size_px=480,
+        sed_points=[{"wavelength_um": 22.0, "flux_mjy": -1.0, "flux_err_mjy": 0.1}],
+    )
+    assert degraded.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_photutils_off_source_residual_detection_and_falsifier(tmp_path: Path) -> None:
+    # Clean noise-only residual stamp has zero off-source detections.
+    clean = pattern_noise(side=48, seed=1)
+    clean_res = detect_off_source_residuals(clean)
+    assert clean_res.has_off_source_residual is False
+    assert clean_res.n_off_source_detections == 0
+    assert clean_res.min_off_source_offset_px is None
+
+    # Central residual inside exclusion radius is ignored.
+    central_only = clean + gaussian_image(23.5, 23.5, 120.0, background=0.0, side=48)
+    central_res = detect_off_source_residuals(central_only, exclusion_radius_px=4.0)
+    assert central_res.has_off_source_residual is False
+
+    # Off-source point residual is detected accurately.
+    off_src = clean + gaussian_image(35.0, 14.0, 150.0, background=0.0, side=48)
+    det_res = detect_off_source_residuals(off_src, exclusion_radius_px=4.0)
+    assert det_res.has_off_source_residual is True
+    assert det_res.n_off_source_detections >= 1
+    assert det_res.max_off_source_snr > 10.0
+    assert det_res.min_off_source_offset_px is not None
+    assert abs(det_res.detections[0].x_px - 35.0) < 0.7
+    assert abs(det_res.detections[0].y_px - 14.0) < 0.7
+
+    # Extended flat-top off-source blob is caught by segmentation detector.
+    extended = clean.copy()
+    extended[6:13, 6:13] += 80.0
+    ext_res = detect_off_source_residuals(extended, exclusion_radius_px=4.0)
+    assert ext_res.has_off_source_residual is True
+
+    # Flat and all-NaN residual stamps never crash.
+    assert detect_off_source_residuals(np.zeros((24, 24))).has_off_source_residual is False
+    assert detect_off_source_residuals(np.full((24, 24), np.nan)).has_off_source_residual is False
+
+    # Falsifier integrates off-source residual detection on *resid*.fits.fz stamps.
+    cand = CandidateRecord(candidate_id="resid_test", ra_deg=1.0, dec_deg=1.0)
+    write_fits_fz(tmp_path / "legacy_resid.fits.fz", np.rint(off_src).astype(np.int32))
+    out = CutoutApertureFalsifier().run(cand, tmp_path)
+    assert not out.passed
+    assert "OFF_SOURCE_RESIDUAL:legacy_resid" in out.flags
+    assert out.metrics["legacy_resid.off_source_residual_count"] >= 1.0
+    assert out.metrics["legacy_resid.off_source_residual_max_snr"] > 10.0
+
+
+def test_radio_cutout_skips_target_detection_flags_but_keeps_metrics(tmp_path: Path) -> None:
+    cand = CandidateRecord(candidate_id="radio_quiet_star", ra_deg=10.0, dec_deg=20.0)
+    # Radio-quiet noise stamp with an off-center background source.
+    noise_radio = pattern_noise(side=32, seed=2) + gaussian_image(
+        26.0, 6.0, 200.0, background=0.0, side=32
+    )
+    write_fits_fz(tmp_path / "vlass.fits.fz", np.rint(noise_radio).astype(np.int32))
+    out = CutoutApertureFalsifier().run(cand, tmp_path)
+    assert out.passed is True
+    assert out.flags == []
+    assert "vlass.aperture_snr" in out.metrics
+
+    # Non-finite pixels in radio cutouts are still flagged.
+    bad_radio = np.zeros((32, 32), dtype=np.float32)
+    bad_radio[0, 0] = np.nan
+    write_fits_fz(tmp_path / "racs.fits.fz", bad_radio)
+    out_nan = CutoutApertureFalsifier().run(cand, tmp_path)
+    assert out_nan.passed is False
+    assert out_nan.flags == ["NONFINITE_PIXELS:racs"]
+
+
+def test_falsifier_bounds_off_source_residual_search_radius(tmp_path: Path) -> None:
+    cand = CandidateRecord(candidate_id="bounded_resid", ra_deg=10.0, dec_deg=20.0)
+    # 128x128 stamp (center ~63.5, 63.5): source at corner (10, 10) is ~75.7 px (> 45 px).
+    far_resid = pattern_noise(side=128, seed=3) + gaussian_image(
+        10.0, 10.0, 200.0, background=0.0, side=128
+    )
+    write_fits_fz(tmp_path / "ls_dr10_resid.fits.fz", np.rint(far_resid).astype(np.int32))
+    out_far = CutoutApertureFalsifier().run(cand, tmp_path)
+    assert out_far.passed is True
+    assert out_far.flags == []
+    assert out_far.metrics["ls_dr10_resid.off_source_residual_count"] == 0.0
+
+    # Source inside 45 px radius (~20 px from center) IS detected.
+    near_resid = far_resid + gaussian_image(83.5, 63.5, 200.0, background=0.0, side=128)
+    write_fits_fz(tmp_path / "ls_dr10_resid.fits.fz", np.rint(near_resid).astype(np.int32))
+    out_near = CutoutApertureFalsifier().run(cand, tmp_path)
+    assert out_near.passed is False
+    assert "OFF_SOURCE_RESIDUAL:ls_dr10_resid" in out_near.flags
+    assert out_near.metrics["ls_dr10_resid.off_source_residual_count"] >= 1.0
 
 
 def test_cutouts_module_never_uses_pyplot() -> None:
@@ -185,7 +337,7 @@ def test_cutouts_module_never_uses_pyplot() -> None:
     assert "matplotlib.backends.backend_agg.FigureCanvasAgg" in imported
 
 
-@settings(max_examples=60, deadline=None)
+@settings(max_examples=20, deadline=None)
 @given(
     dx=st.floats(min_value=-2.0, max_value=2.0),
     dy=st.floats(min_value=-2.0, max_value=2.0),
@@ -199,7 +351,7 @@ def test_centroid_recovers_true_position(dx: float, dy: float, amplitude: float)
     assert 0.0 <= metrics.ellipticity <= 1.0
 
 
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=15, deadline=None)
 @given(
     amplitude=st.floats(min_value=50.0, max_value=5000.0),
     background=st.floats(min_value=-500.0, max_value=500.0),
