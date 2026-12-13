@@ -198,19 +198,46 @@ def parse_tabular_text(
     return FetchStatus.OK, rows
 
 
-def has_fits_magic(data: bytes) -> bool:
-    """Return True when raw or gzip-compressed bytes start with FITS ``SIMPLE  =`` magic."""
-    if not data:
+def has_fits_magic(source: bytes | str | Path) -> bool:
+    """Return True when raw or gzip-compressed bytes/file start with FITS ``SIMPLE  =`` magic."""
+    if isinstance(source, bytes):
+        if not source:
+            return False
+        if source.startswith(FITS_MAGIC_PREFIX):
+            return True
+        if source.startswith(GZIP_MAGIC_PREFIX):
+            try:
+                with gzip.GzipFile(fileobj=BytesIO(source)) as gz:
+                    prefix = gz.read(len(FITS_MAGIC_PREFIX))
+                return prefix.startswith(FITS_MAGIC_PREFIX)
+            except Exception:
+                return False
         return False
-    if data.startswith(FITS_MAGIC_PREFIX):
-        return True
-    if data.startswith(GZIP_MAGIC_PREFIX):
-        try:
-            with gzip.GzipFile(fileobj=BytesIO(data)) as gz:
+
+    path = Path(source)
+    if not path.is_file():
+        return False
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(len(FITS_MAGIC_PREFIX))
+        if head.startswith(FITS_MAGIC_PREFIX):
+            return True
+        if head.startswith(GZIP_MAGIC_PREFIX):
+            with gzip.open(path, "rb") as gz:
                 prefix = gz.read(len(FITS_MAGIC_PREFIX))
             return prefix.startswith(FITS_MAGIC_PREFIX)
-        except Exception:
-            return False
+    except Exception:
+        return False
+    return False
+
+
+def _hdul_has_finite_pixels(hdul: fits.HDUList) -> bool:
+    for hdu in hdul:
+        if hdu.data is None:
+            continue
+        arr = np.asarray(hdu.data)
+        if arr.size > 0 and np.issubdtype(arr.dtype, np.number) and bool(np.isfinite(arr).any()):
+            return True
     return False
 
 
@@ -229,47 +256,29 @@ def fits_has_finite_pixels(source: bytes | str | Path) -> bool:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", VerifyWarning)
                 with fits.open(BytesIO(raw), memmap=False) as hdul:
-                    for hdu in hdul:
-                        if hdu.data is None:
-                            continue
-                        arr = np.asarray(hdu.data)
-                        if (
-                            arr.size > 0
-                            and np.issubdtype(arr.dtype, np.number)
-                            and bool(np.isfinite(arr).any())
-                        ):
-                            return True
+                    return _hdul_has_finite_pixels(hdul)
         except Exception:
             return False
-        return False
 
     path = Path(source)
-    if not path.is_file():
+    if not has_fits_magic(path):
         return False
     try:
         with path.open("rb") as handle:
-            head = handle.read(64)
-    except OSError:
-        return False
-    if not has_fits_magic(head):
-        return False
-    try:
+            is_gzip = handle.read(len(GZIP_MAGIC_PREFIX)).startswith(GZIP_MAGIC_PREFIX)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", VerifyWarning)
-            with fits.open(path, memmap=True) as hdul:
-                for hdu in hdul:
-                    if hdu.data is None:
-                        continue
-                    arr = np.asarray(hdu.data)
-                    if (
-                        arr.size > 0
-                        and np.issubdtype(arr.dtype, np.number)
-                        and bool(np.isfinite(arr).any())
-                    ):
-                        return True
+            if is_gzip:
+                with gzip.open(path, "rb") as gz, fits.open(gz, memmap=False) as hdul:
+                    return _hdul_has_finite_pixels(hdul)
+            try:
+                with fits.open(path, memmap=True) as hdul:
+                    return _hdul_has_finite_pixels(hdul)
+            except ValueError:
+                with fits.open(path, memmap=False) as hdul:
+                    return _hdul_has_finite_pixels(hdul)
     except Exception:
         return False
-    return False
 
 
 def _http_error_status(status_code: int) -> FetchStatus:

@@ -174,13 +174,7 @@ class LegacyDr10SurveyPlugin:
             return payload
 
         path = Path(payload.artifacts[artifact_name])
-        head = b""
-        try:
-            with path.open("rb") as handle:
-                head = handle.read(64)
-        except OSError:
-            head = b""
-        if not has_fits_magic(head):
+        if not has_fits_magic(path):
             path.unlink(missing_ok=True)
             return payload.model_copy(
                 update={

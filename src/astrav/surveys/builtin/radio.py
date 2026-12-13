@@ -362,13 +362,7 @@ class RadioCutoutSurveyPlugin:
             )
         if cut.status == FetchStatus.OK and art_name in cut.artifacts:
             path = cut.artifacts[art_name]
-            raw_head = b""
-            try:
-                with Path(path).open("rb") as handle:
-                    raw_head = handle.read(64)
-            except OSError:
-                raw_head = b""
-            if not has_fits_magic(raw_head):
+            if not has_fits_magic(path):
                 Path(path).unlink(missing_ok=True)
                 warns.append(f"{survey_name}:invalid_fits_magic")
                 return _RadioSurveyOutcome(

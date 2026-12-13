@@ -305,6 +305,23 @@ async def test_http_4xx_maps_to_client_error_across_transports_and_fits_helpers(
     assert fits_has_finite_pixels(fits_nan_bytes) is False
     assert fits_has_finite_pixels(b"<html>not fits</html>") is False
 
+    # Scaled uint16 (BZERO/BSCALE) FITS on disk must pass memmap fallback cleanly.
+    uint16_path = tmp_path / "scaled_uint16.fits"
+    fits.PrimaryHDU(data=np.arange(64 * 64, dtype=np.uint16).reshape(64, 64)).writeto(uint16_path)
+    assert has_fits_magic(uint16_path) is True
+    assert fits_has_finite_pixels(uint16_path) is True
+
+    # Gzipped FITS with a long filename header (> 64 bytes before deflate stream) cached as .bin.
+    long_gz_path = tmp_path / "cached_long_header.bin"
+    long_name = "euclid_dr1_vis_cutout_" + ("x" * 80) + ".fits"
+    with (
+        long_gz_path.open("wb") as raw_out,
+        gzip.GzipFile(filename=long_name, mode="wb", fileobj=raw_out) as gz_out,
+    ):
+        gz_out.write(fits_ok_bytes)
+    assert has_fits_magic(long_gz_path) is True
+    assert fits_has_finite_pixels(long_gz_path) is True
+
     tap_url = "https://example.org/tap/sync"
     gator_url = "https://example.org/gator"
     scs_url = "https://example.org/scs"

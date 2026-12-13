@@ -78,6 +78,15 @@ _OPTICAL_EUCLID_BAND_TO_TIER: dict[str, str] = {
     "decaps2": "decaps2",
     "panstarrs1": "panstarrs1",
 }
+_STAGED_BAND_RESOLUTION_ARCSEC: dict[str, float] = {
+    "euclid_vis": TIER_RESOLUTION_ARCSEC["euclid_dr1"],
+    "vhs_nir": TIER_RESOLUTION_ARCSEC["vhs_ukidss"],
+    "ukidss_nir": TIER_RESOLUTION_ARCSEC["vhs_ukidss"],
+    "ls_dr10": TIER_RESOLUTION_ARCSEC["legacy_dr10"],
+    "decaps2": TIER_RESOLUTION_ARCSEC["decaps2"],
+    "panstarrs1": TIER_RESOLUTION_ARCSEC["panstarrs1"],
+    "nir": TIER_RESOLUTION_ARCSEC["2mass"],
+}
 _OPTICAL_EUCLID_BANDS: frozenset[str] = frozenset({*_OPTICAL_EUCLID_BAND_TO_TIER, "optical"})
 _RADIO_BANDS: frozenset[str] = frozenset({"vlass", "racs", "lotss", "radio"})
 
@@ -512,30 +521,23 @@ def _resolve_verified_deblending_resolution(
     leg_rec: Mapping[str, Any],
     staged_bands: set[str],
 ) -> float | None:
-    """Return deblending resolution (arcsec) only when backed by a finite staged cutout."""
+    """Return deblending resolution (arcsec) computed strictly from finite staged cutouts."""
     verified_opt = staged_bands & _OPTICAL_EUCLID_BANDS
     if not verified_opt:
         return None
 
     band_resolutions = [
-        TIER_RESOLUTION_ARCSEC[tier]
-        for band, tier in _OPTICAL_EUCLID_BAND_TO_TIER.items()
-        if band in staged_bands and tier in TIER_RESOLUTION_ARCSEC
+        _STAGED_BAND_RESOLUTION_ARCSEC[band]
+        for band in staged_bands
+        if band in _STAGED_BAND_RESOLUTION_ARCSEC
     ]
-    best_band_res = min(band_resolutions) if band_resolutions else None
+    if band_resolutions:
+        return round(min(band_resolutions), 4)
 
+    # Generic "optical" band fallback (reject < 0.5" space resolutions without euclid_vis).
     raw_res = _finite_float(leg_rec.get("deblending_resolution_arcsec"))
-    best_tier = str(leg_rec.get("best_tier") or "").strip().lower()
-    euclid_staged = "euclid_vis" in staged_bands
-
-    # Never propagate 0.16" Euclid resolution when euclid_vis was absent or dropped (all-NaN).
-    if not euclid_staged and (best_tier == "euclid_dr1" or (raw_res is not None and raw_res < 0.5)):
-        return round(best_band_res, 4) if best_band_res is not None else None
-
-    if raw_res is not None and 0.0 < raw_res <= 60.0:
+    if raw_res is not None and 0.5 <= raw_res <= 60.0:
         return round(raw_res, 4)
-    if best_band_res is not None:
-        return round(best_band_res, 4)
     return 1.1
 
 
@@ -741,14 +743,7 @@ def _stage_cutout_fits_fz(
     candidate: CandidateRecord,
 ) -> bool:
     """Convert or copy ``src_path`` into a valid 2-D ``<= 256 x 256`` ``.fits.fz`` cutout."""
-    if not src_path.is_file():
-        return False
-    try:
-        with src_path.open("rb") as handle:
-            head = handle.read(64)
-    except OSError:
-        return False
-    if not has_fits_magic(head):
+    if not src_path.is_file() or not has_fits_magic(src_path):
         return False
 
     # Fast path: pre-staged .fits.fz files that already pass Plane B load_cutout invariants.
@@ -1040,12 +1035,12 @@ def evaluate_modality_coverage(
             modalities["radio"] = "UNVERIFIED"
         elif has_finite_radio:
             modalities["radio"] = "EXECUTED"
-        elif rad_payload.get("artifacts"):
+        elif rad_payload.get("artifacts") or any_sub_unverified:
             modalities["radio"] = "UNVERIFIED"
-        elif "surveys_attempted" in rad_rec and not _as_list(rad_rec.get("surveys_attempted")):
+        elif (
+            "surveys_attempted" in rad_rec and not _as_list(rad_rec.get("surveys_attempted"))
+        ) or r_status == FetchStatus.EMPTY_VERIFIED.value:
             modalities["radio"] = "NOT_RUN"
-        elif r_status == FetchStatus.EMPTY_VERIFIED.value and not any_sub_unverified:
-            modalities["radio"] = "EXECUTED"
         else:
             modalities["radio"] = "UNVERIFIED"
 

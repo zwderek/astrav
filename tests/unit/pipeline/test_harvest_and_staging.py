@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
+import io
 import json
 from pathlib import Path
 from typing import Any
@@ -796,8 +798,22 @@ def test_fail_closed_nan_euclid_guard_and_html_cutout_rejection(tmp_path: Path) 
     html_radio = blobs / "lotss_error.fits"
     html_radio.write_text("<html><body>502 Bad Gateway</body></html>", encoding="utf-8")
 
+    # Gzipped FITS cutout with >90-byte embedded filename header (deflate block starts >64 bytes).
+    raw_ps1_buf = io.BytesIO()
+    fits.PrimaryHDU(_gaussian_2d(16, 450.0).astype(np.float32)).writeto(raw_ps1_buf)
+    gz_ps1_buf = io.BytesIO()
+    with gzip.GzipFile(
+        filename="archive_cutout_panstarrs1_dr1_i_" + ("x" * 90) + ".fits",
+        mode="wb",
+        fileobj=gz_ps1_buf,
+    ) as gz_handle:
+        gz_handle.write(raw_ps1_buf.getvalue())
+    gzip_ps1 = blobs / "ps1_long_header_gzip.fits"
+    gzip_ps1.write_bytes(gz_ps1_buf.getvalue())
+
     cand_fallback = CandidateRecord(candidate_id="C_FALLBACK", ra_deg=40.0, dec_deg=10.0)
     cand_nan_only = CandidateRecord(candidate_id="C_NAN_ONLY", ra_deg=41.0, dec_deg=11.0)
+    cand_vhs_drop = CandidateRecord(candidate_id="C_VHS_DROP", ra_deg=42.0, dec_deg=-35.0)
 
     art.write_json(
         run_id,
@@ -859,11 +875,57 @@ def test_fail_closed_nan_euclid_guard_and_html_cutout_rejection(tmp_path: Path) 
         },
     )
 
+    art.write_json(
+        run_id,
+        "C_VHS_DROP/raw/gaia_dr4.json",
+        {"status": "OK", "records": [{"phot_g_mean_mag": 14.5, "bp_rp": 0.9, "parallax": 0.9}]},
+    )
+    art.write_json(
+        run_id,
+        "C_VHS_DROP/raw/neowise.json",
+        {"status": "OK", "records": [{"w1mpro": 13.0, "w2mpro": 12.9, "ph_qual": "AAUU"}]},
+    )
+    art.write_json(
+        run_id,
+        "C_VHS_DROP/raw/legacy_dr10.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "best_tier": "vhs_ukidss",
+                    "deblending_resolution_arcsec": 0.90,
+                    "optical_tier": "panstarrs1",
+                    "nir_tier": "vhs",
+                    "tier_statuses": {"panstarrs1": "OK", "vhs_ukidss": "OK"},
+                }
+            ],
+            "artifacts": {
+                "optical_fits": str(gzip_ps1),
+                "nir_fits": str(nan_euclid),
+            },
+        },
+    )
+    art.write_json(
+        run_id,
+        "C_VHS_DROP/raw/radio_cutout.json",
+        {
+            "status": "EMPTY_VERIFIED",
+            "records": [
+                {
+                    "surveys_attempted": ["racs"],
+                    "surveys_succeeded": [],
+                    "per_survey": {"racs": {"status": "EMPTY_VERIFIED"}},
+                }
+            ],
+            "artifacts": {},
+        },
+    )
+
     in_dir = tmp_path / "runs" / run_id / "sandbox_in"
     out_dir = tmp_path / "runs" / run_id / "sandbox_out"
     req = stage_plane_b_batch(
         run_id=run_id,
-        candidates=[cand_fallback, cand_nan_only],
+        candidates=[cand_fallback, cand_nan_only, cand_vhs_drop],
         artifact_store=art,
         input_dir=in_dir,
         output_dir=out_dir,
@@ -895,6 +957,17 @@ def test_fail_closed_nan_euclid_guard_and_html_cutout_rejection(tmp_path: Path) 
     assert cov_nan["astrometry"] == "NOT_RUN"
     assert cov_nan["photometry"] == "NOT_RUN"
     assert cov_nan["radio"] == "NOT_RUN"
+
+    # Candidate C: gzipped FITS (>64B header) stages; dropped VHS does not leak 0.9";
+    # EMPTY_VERIFIED radio without cutout stays NOT_RUN (never fail-open EXECUTED).
+    assert (in_dir / "C_VHS_DROP" / "panstarrs1.fits.fz").is_file()
+    assert not (in_dir / "C_VHS_DROP" / "vhs_nir.fits.fz").exists()
+    blend_vhs = json.loads((in_dir / "C_VHS_DROP" / BLEND_FILE).read_text(encoding="utf-8"))
+    assert blend_vhs["deblending_resolution_arcsec"] == pytest.approx(1.25)
+    cov_vhs = json.loads((in_dir / "C_VHS_DROP" / COVERAGE_FILE).read_text(encoding="utf-8"))
+    assert cov_vhs["modalities"]["optical_deblending"] == "EXECUTED"
+    assert cov_vhs["modalities"]["radio"] == "NOT_RUN"
+    assert cov_vhs["all_required_vetoes_executed"] is False
 
     health = art.read_json(art.resolve_uri(run_id, SUB_SOURCE_HEALTH_FILE))
     assert health["legacy_dr10.euclid_dr1"]["CLIENT_ERROR"] == 2

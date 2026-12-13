@@ -473,15 +473,9 @@ class SurveyClient:
         )
         blob_file = self._cache_path(query_sha, ".bin")
         if blob_file.exists():
-            cached_valid = True
-            if require_fits:
-                try:
-                    with blob_file.open("rb") as handle:
-                        cached_valid = has_fits_magic(handle.read(64))
-                except OSError:
-                    cached_valid = False
-                if not cached_valid:
-                    blob_file.unlink(missing_ok=True)
+            cached_valid = has_fits_magic(blob_file) if require_fits else True
+            if not cached_valid:
+                blob_file.unlink(missing_ok=True)
             if cached_valid:
                 self._touch(blob_file)
                 return SurveyPayload(
