@@ -68,7 +68,11 @@ def _angular_sep_arcsec(ra1: float, dec1: float, ra2: float, dec2: float) -> flo
 
 
 def _merge_fetch_status(primary: FetchStatus, secondary: FetchStatus) -> FetchStatus:
-    for severe in (FetchStatus.TRUNCATED_ABORT, FetchStatus.TIMEOUT_UNVERIFIED):
+    for severe in (
+        FetchStatus.TRUNCATED_ABORT,
+        FetchStatus.TIMEOUT_UNVERIFIED,
+        FetchStatus.CLIENT_ERROR,
+    ):
         if primary == severe or secondary == severe:
             return severe
     if primary == FetchStatus.OK:
@@ -446,7 +450,11 @@ class GaiaDr4SurveyPlugin:
                 maxrec=self.maxrec,
             )
             warnings.extend(nb_lookup.warnings)
-            if nb_lookup.status in (FetchStatus.TRUNCATED_ABORT, FetchStatus.TIMEOUT_UNVERIFIED):
+            if nb_lookup.status in (
+                FetchStatus.TRUNCATED_ABORT,
+                FetchStatus.TIMEOUT_UNVERIFIED,
+                FetchStatus.CLIENT_ERROR,
+            ):
                 return nb_lookup.model_copy(update={"survey_name": self.name, "warnings": warnings})
 
             if nb_lookup.records:
@@ -660,6 +668,7 @@ class GaiaDr4SurveyPlugin:
                 if batch_payload.status in (
                     FetchStatus.TRUNCATED_ABORT,
                     FetchStatus.TIMEOUT_UNVERIFIED,
+                    FetchStatus.CLIENT_ERROR,
                 ):
                     batch_status_by_cid[cid] = batch_payload.status
                     continue
@@ -821,7 +830,11 @@ class GaiaDr4SurveyPlugin:
                 sid = target_sid_by_cid[cid]
                 q_sha = q_sha or source_chunk_sha.get(sid, "")
                 chunk_st = source_chunk_status.get(sid, FetchStatus.EMPTY_VERIFIED)
-                if chunk_st in (FetchStatus.TRUNCATED_ABORT, FetchStatus.TIMEOUT_UNVERIFIED):
+                if chunk_st in (
+                    FetchStatus.TRUNCATED_ABORT,
+                    FetchStatus.TIMEOUT_UNVERIFIED,
+                    FetchStatus.CLIENT_ERROR,
+                ):
                     c_status = chunk_st
                 elif sid in source_by_sid:
                     meta = dr3_map_by_cid.get(cid, {"dr4_source_id": sid})

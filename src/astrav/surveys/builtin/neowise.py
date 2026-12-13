@@ -45,7 +45,11 @@ def _finite_float(val: Any) -> float | None:
 
 
 def _merge_status(statuses: Sequence[FetchStatus]) -> FetchStatus:
-    for severe in (FetchStatus.TRUNCATED_ABORT, FetchStatus.TIMEOUT_UNVERIFIED):
+    for severe in (
+        FetchStatus.TRUNCATED_ABORT,
+        FetchStatus.TIMEOUT_UNVERIFIED,
+        FetchStatus.CLIENT_ERROR,
+    ):
         if any(s == severe for s in statuses):
             return severe
     if any(s == FetchStatus.OK for s in statuses):

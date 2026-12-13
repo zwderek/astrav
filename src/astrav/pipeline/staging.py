@@ -20,6 +20,7 @@ from astrav.core.schemas import (
     EvidencePacket,
     FetchStatus,
     SandboxBatchRequest,
+    SurveyPayload,
 )
 from astrav.guardrails import (
     ASTROMETRY_FILE,
@@ -36,8 +37,49 @@ from astrav.guardrails.astrometry import (
 from astrav.guardrails.cutouts import MAX_CUTOUT_SIDE_PX, load_cutout
 from astrav.guardrails.photometry import convert_magnitude_point
 from astrav.stores.artifacts import LocalArtifactStore, _uri_to_local_path
+from astrav.surveys.builtin.legacy import TIER_RESOLUTION_ARCSEC
+from astrav.surveys.http_archive import has_fits_magic
 
+COVERAGE_FILE = "coverage.json"
+SUB_SOURCE_HEALTH_FILE = "sub_source_health.json"
+
+ALL_MODALITIES: tuple[str, ...] = (
+    "astrometry",
+    "photometry",
+    "optical_deblending",
+    "radio",
+    "vetting",
+)
+REQUIRED_VETO_MODALITIES: tuple[str, ...] = (
+    "astrometry",
+    "photometry",
+    "optical_deblending",
+    "radio",
+)
+
+_ALL_STATUS_KEYS: tuple[str, ...] = (
+    FetchStatus.OK.value,
+    FetchStatus.EMPTY_VERIFIED.value,
+    FetchStatus.TIMEOUT_UNVERIFIED.value,
+    FetchStatus.CLIENT_ERROR.value,
+    FetchStatus.TRUNCATED_ABORT.value,
+)
 _VALID_FETCH_STATUSES: frozenset[str] = frozenset(s.value for s in FetchStatus)
+_UNVERIFIED_STATUS_STRINGS: frozenset[str] = frozenset(
+    {
+        FetchStatus.TIMEOUT_UNVERIFIED.value,
+        FetchStatus.CLIENT_ERROR.value,
+        FetchStatus.TRUNCATED_ABORT.value,
+    }
+)
+_OPTICAL_EUCLID_BAND_TO_TIER: dict[str, str] = {
+    "euclid_vis": "euclid_dr1",
+    "ls_dr10": "legacy_dr10",
+    "decaps2": "decaps2",
+    "panstarrs1": "panstarrs1",
+}
+_OPTICAL_EUCLID_BANDS: frozenset[str] = frozenset({*_OPTICAL_EUCLID_BAND_TO_TIER, "optical"})
+_RADIO_BANDS: frozenset[str] = frozenset({"vlass", "racs", "lotss", "radio"})
 
 SURVEY_STAGE_ORDER: tuple[str, ...] = (
     "gaia_dr4",
@@ -466,11 +508,44 @@ def _normalize_wise_cc_flags(raw_val: Any) -> str | None:
     return text if len(text) == 4 else None
 
 
+def _resolve_verified_deblending_resolution(
+    leg_rec: Mapping[str, Any],
+    staged_bands: set[str],
+) -> float | None:
+    """Return deblending resolution (arcsec) only when backed by a finite staged cutout."""
+    verified_opt = staged_bands & _OPTICAL_EUCLID_BANDS
+    if not verified_opt:
+        return None
+
+    band_resolutions = [
+        TIER_RESOLUTION_ARCSEC[tier]
+        for band, tier in _OPTICAL_EUCLID_BAND_TO_TIER.items()
+        if band in staged_bands and tier in TIER_RESOLUTION_ARCSEC
+    ]
+    best_band_res = min(band_resolutions) if band_resolutions else None
+
+    raw_res = _finite_float(leg_rec.get("deblending_resolution_arcsec"))
+    best_tier = str(leg_rec.get("best_tier") or "").strip().lower()
+    euclid_staged = "euclid_vis" in staged_bands
+
+    # Never propagate 0.16" Euclid resolution when euclid_vis was absent or dropped (all-NaN).
+    if not euclid_staged and (best_tier == "euclid_dr1" or (raw_res is not None and raw_res < 0.5)):
+        return round(best_band_res, 4) if best_band_res is not None else None
+
+    if raw_res is not None and 0.0 < raw_res <= 60.0:
+        return round(raw_res, 4)
+    if best_band_res is not None:
+        return round(best_band_res, 4)
+    return 1.1
+
+
 def _build_blend_payload(
     candidate: CandidateRecord,
     payloads_by_plugin: Mapping[str, dict[str, Any]],
     phot_points: Sequence[Mapping[str, Any]],
     astrometry_dict: Mapping[str, Any],
+    *,
+    verified_deblending_resolution_arcsec: float | None = None,
 ) -> dict[str, Any]:
     """Build Plane B ``blend.json`` mapping Gaia, NEOWISE, Legacy, and Radio diagnostics."""
     meta = candidate.metadata
@@ -478,7 +553,6 @@ def _build_blend_payload(
     gaia_rec = _first_record(gaia_payload)
     neo_rec = _first_record(payloads_by_plugin.get("neowise"))
     allwise = _as_dict(neo_rec.get("allwise"))
-    leg_rec = _first_record(payloads_by_plugin.get("legacy_dr10"))
     rad_rec = _first_record(payloads_by_plugin.get("radio_cutout"))
 
     n_gaia_neighbors = _finite_int(gaia_rec.get("neighbor_count_3arcsec"))
@@ -522,10 +596,12 @@ def _build_blend_payload(
         "n_gaia_neighbors": n_gaia_neighbors,
     }
 
-    # Sub-arcsec / arcsec PSF Hot DOG deblending resolution from optical/NIR waterfall.
-    deblend_res = _finite_float(leg_rec.get("deblending_resolution_arcsec"))
-    if deblend_res is not None and 0.0 < deblend_res <= 60.0:
-        blend["deblending_resolution_arcsec"] = round(deblend_res, 4)
+    # Sub-arcsec / arcsec PSF Hot DOG deblending resolution gated on finite staged cutout.
+    if (
+        verified_deblending_resolution_arcsec is not None
+        and 0.0 < verified_deblending_resolution_arcsec <= 60.0
+    ):
+        blend["deblending_resolution_arcsec"] = round(verified_deblending_resolution_arcsec, 4)
 
     # AllWISE contamination, extension, moon, and 2-arcmin W4 cirrus diagnostics.
     cc_flags = _normalize_wise_cc_flags(
@@ -667,6 +743,13 @@ def _stage_cutout_fits_fz(
     """Convert or copy ``src_path`` into a valid 2-D ``<= 256 x 256`` ``.fits.fz`` cutout."""
     if not src_path.is_file():
         return False
+    try:
+        with src_path.open("rb") as handle:
+            head = handle.read(64)
+    except OSError:
+        return False
+    if not has_fits_magic(head):
+        return False
 
     # Fast path: pre-staged .fits.fz files that already pass Plane B load_cutout invariants.
     if src_path.name.endswith(CUTOUT_SUFFIX):
@@ -775,8 +858,8 @@ def _stage_candidate_cutouts(
     payloads_by_plugin: Mapping[str, dict[str, Any]],
     artifact_store: ArtifactStore,
     run_id: str,
-) -> None:
-    """Stage all multi-survey FITS/FITS.FZ cutouts into ``cand_in`` using canonical band names."""
+) -> set[str]:
+    """Stage all multi-survey FITS/FITS.FZ cutouts into ``cand_in`` and return staged band names."""
     staged_sources: set[str] = set()
     staged_bands: set[str] = set()
 
@@ -864,13 +947,211 @@ def _stage_candidate_cutouts(
                 if _stage_cutout_fits_fz(resolved_src, dst, band=band, candidate=candidate):
                     staged_sources.add(source_key)
                     staged_bands.add(band)
+    return staged_bands
+
+
+def evaluate_modality_coverage(
+    *,
+    candidate: CandidateRecord,
+    payloads_by_plugin: Mapping[str, Mapping[str, Any]],
+    staged_bands: set[str],
+    phot_points: Sequence[Mapping[str, Any]],
+    astrometry_dict: Mapping[str, Any],
+    verified_deblending_resolution_arcsec: float | None,
+) -> dict[str, Any]:
+    """Evaluate tri-state modality coverage (``EXECUTED``, ``NOT_RUN``, ``UNVERIFIED``)."""
+    modalities: dict[str, str] = {}
+
+    # 1. Astrometry (Gaia DR4).
+    gaia_payload = payloads_by_plugin.get("gaia_dr4")
+    if gaia_payload is None:
+        modalities["astrometry"] = "NOT_RUN"
+    else:
+        g_status = str(gaia_payload.get("status") or "").strip().upper()
+        gaia_rec = _first_record(gaia_payload)
+        if g_status in _UNVERIFIED_STATUS_STRINGS or (
+            g_status == FetchStatus.EMPTY_VERIFIED.value and not gaia_rec
+        ):
+            modalities["astrometry"] = "UNVERIFIED"
+        elif gaia_rec or astrometry_dict.get("parallax_mas") is not None:
+            modalities["astrometry"] = "EXECUTED"
+        else:
+            modalities["astrometry"] = "UNVERIFIED"
+
+    # 2. Broadband SED Photometry (Gaia + AllWISE/NEOWISE).
+    neo_payload = payloads_by_plugin.get("neowise")
+    if neo_payload is None:
+        modalities["photometry"] = "NOT_RUN"
+    else:
+        n_status = str(neo_payload.get("status") or "").strip().upper()
+        g_status = (
+            str(gaia_payload.get("status") or "").strip().upper()
+            if gaia_payload is not None
+            else ""
+        )
+        has_wise_band = any(str(pt.get("band", "")).startswith("WISE_") for pt in phot_points)
+        if n_status in _UNVERIFIED_STATUS_STRINGS or g_status in _UNVERIFIED_STATUS_STRINGS:
+            modalities["photometry"] = "UNVERIFIED"
+        elif len(phot_points) >= 3 and has_wise_band:
+            modalities["photometry"] = "EXECUTED"
+        else:
+            modalities["photometry"] = "UNVERIFIED"
+
+    # 3. Optical / Euclid Deblending.
+    leg_payload = payloads_by_plugin.get("legacy_dr10")
+    has_finite_opt = (
+        bool(staged_bands & _OPTICAL_EUCLID_BANDS)
+        and verified_deblending_resolution_arcsec is not None
+    )
+    if leg_payload is None:
+        modalities["optical_deblending"] = "EXECUTED" if has_finite_opt else "NOT_RUN"
+    else:
+        l_status = str(leg_payload.get("status") or "").strip().upper()
+        leg_rec = _first_record(leg_payload)
+        tiers_attempted = _as_list(leg_rec.get("tiers_attempted"))
+        if l_status == FetchStatus.TRUNCATED_ABORT.value:
+            modalities["optical_deblending"] = "UNVERIFIED"
+        elif has_finite_opt:
+            modalities["optical_deblending"] = "EXECUTED"
+        elif (
+            "tiers_attempted" in leg_rec
+            and not tiers_attempted
+            and not leg_payload.get("artifacts")
+        ):
+            modalities["optical_deblending"] = "NOT_RUN"
+        else:
+            modalities["optical_deblending"] = "UNVERIFIED"
+
+    # 4. Radio AGN Cutout Veto (VLASS / RACS / LoTSS).
+    rad_payload = payloads_by_plugin.get("radio_cutout")
+    has_finite_radio = bool(staged_bands & _RADIO_BANDS)
+    if rad_payload is None:
+        modalities["radio"] = "EXECUTED" if has_finite_radio else "NOT_RUN"
+    else:
+        r_status = str(rad_payload.get("status") or "").strip().upper()
+        rad_rec = _first_record(rad_payload)
+        per_survey = _as_dict(rad_rec.get("per_survey"))
+        any_sub_unverified = any(
+            isinstance(info, Mapping)
+            and str(info.get("status") or "").strip().upper() in _UNVERIFIED_STATUS_STRINGS
+            for info in per_survey.values()
+        )
+        if r_status in _UNVERIFIED_STATUS_STRINGS:
+            modalities["radio"] = "UNVERIFIED"
+        elif has_finite_radio:
+            modalities["radio"] = "EXECUTED"
+        elif rad_payload.get("artifacts"):
+            modalities["radio"] = "UNVERIFIED"
+        elif "surveys_attempted" in rad_rec and not _as_list(rad_rec.get("surveys_attempted")):
+            modalities["radio"] = "NOT_RUN"
+        elif r_status == FetchStatus.EMPTY_VERIFIED.value and not any_sub_unverified:
+            modalities["radio"] = "EXECUTED"
+        else:
+            modalities["radio"] = "UNVERIFIED"
+
+    # 5. Multi-Archive Vetting (eROSITA, 5XMM, SDSS-V, SIMBAD, VSX, SkyBoT, ADS).
+    vet_payload = payloads_by_plugin.get("vetting")
+    if vet_payload is None:
+        modalities["vetting"] = "NOT_RUN"
+    else:
+        v_status = str(vet_payload.get("status") or "").strip().upper()
+        vet_rec = _first_record(vet_payload)
+        sub_statuses = _as_dict(vet_rec.get("sub_statuses"))
+        any_sub_unverified = any(
+            str(st).strip().upper() in _UNVERIFIED_STATUS_STRINGS for st in sub_statuses.values()
+        )
+        if v_status in _UNVERIFIED_STATUS_STRINGS or any_sub_unverified:
+            modalities["vetting"] = "UNVERIFIED"
+        elif vet_rec or v_status in (FetchStatus.OK.value, FetchStatus.EMPTY_VERIFIED.value):
+            modalities["vetting"] = "EXECUTED"
+        else:
+            modalities["vetting"] = "UNVERIFIED"
+
+    return {
+        "schema_major": 1,
+        "schema_version": "1.0",
+        "candidate_id": candidate.candidate_id,
+        "modalities": modalities,
+        "required_veto_modalities": list(REQUIRED_VETO_MODALITIES),
+        "all_required_vetoes_executed": all(
+            modalities[m] == "EXECUTED" for m in REQUIRED_VETO_MODALITIES
+        ),
+        "staged_cutout_bands": sorted(staged_bands),
+        "verified_deblending_resolution_arcsec": verified_deblending_resolution_arcsec,
+    }
+
+
+def summarize_sub_source_health(
+    payload_items: Mapping[str, Mapping[str, Any]] | Sequence[Any],
+) -> dict[str, dict[str, Any]]:
+    """Aggregate per-survey and per-sub-archive status counts and failure rates."""
+    counts_by_source: dict[str, dict[str, int]] = {}
+
+    def _record_status(source_key: str, raw_status: Any) -> None:
+        s_val = raw_status.value if isinstance(raw_status, FetchStatus) else str(raw_status or "")
+        s_clean = s_val.strip().upper()
+        if s_clean not in _VALID_FETCH_STATUSES:
+            return
+        bucket = counts_by_source.setdefault(source_key, dict.fromkeys(_ALL_STATUS_KEYS, 0))
+        bucket[s_clean] += 1
+
+    def _consume_payload(default_name: str, item: Any) -> None:
+        raw_dict = (
+            item.model_dump(mode="json")
+            if isinstance(item, SurveyPayload)
+            else (dict(item) if isinstance(item, Mapping) else None)
+        )
+        if raw_dict is None:
+            return
+        plugin_name = str(raw_dict.get("survey_name") or default_name).strip() or default_name
+        if "status" in raw_dict:
+            _record_status(plugin_name, raw_dict.get("status"))
+        rec = _first_record(raw_dict)
+        for tier_name, tier_st in _as_dict(rec.get("tier_statuses")).items():
+            _record_status(f"{plugin_name}.{tier_name}", tier_st)
+        for srv_name, srv_info in _as_dict(rec.get("per_survey")).items():
+            if isinstance(srv_info, Mapping):
+                _record_status(f"{plugin_name}.{srv_name}", srv_info.get("status"))
+        for sub_name, sub_st in _as_dict(rec.get("sub_statuses")).items():
+            _record_status(f"{plugin_name}.{sub_name}", sub_st)
+
+    entries: Sequence[Any] = (
+        list(payload_items.values()) if isinstance(payload_items, Mapping) else payload_items
+    )
+    for elem in entries:
+        if isinstance(elem, SurveyPayload):
+            _consume_payload(elem.survey_name, elem)
+        elif (
+            isinstance(elem, Mapping)
+            and "status" in elem
+            and ("survey_name" in elem or "records" in elem)
+        ):
+            _consume_payload(str(elem.get("survey_name") or "unknown"), elem)
+        elif isinstance(elem, Mapping):
+            for p_name, p_payload in elem.items():
+                _consume_payload(str(p_name), p_payload)
+
+    summary: dict[str, dict[str, Any]] = {}
+    for source_key in sorted(counts_by_source):
+        bucket = counts_by_source[source_key]
+        total = sum(bucket.values())
+        failures = sum(bucket[st] for st in _UNVERIFIED_STATUS_STRINGS)
+        summary[source_key] = {
+            "total": total,
+            **{st: bucket[st] for st in _ALL_STATUS_KEYS},
+            "failure_count": failures,
+            "failure_rate": round(failures / total, 6) if total > 0 else 0.0,
+        }
+    return summary
 
 
 def _enrich_candidate_metadata(
     candidate: CandidateRecord,
     payloads_by_plugin: Mapping[str, dict[str, Any]],
+    *,
+    modality_coverage: Mapping[str, str] | None = None,
 ) -> CandidateRecord:
-    """Attach quad-state survey statuses, vetting, and NEOWISE summaries to ``CandidateRecord``."""
+    """Attach survey statuses, modality coverage, and summaries to ``CandidateRecord``."""
     survey_statuses: dict[str, str] = {}
     existing_statuses = candidate.metadata.get("survey_statuses")
     if isinstance(existing_statuses, Mapping):
@@ -887,12 +1168,14 @@ def _enrich_candidate_metadata(
 
     neo_rec = _first_record(payloads_by_plugin.get("neowise"))
     vet_rec = _first_record(payloads_by_plugin.get("vetting"))
-    if not survey_statuses and not neo_rec and not vet_rec:
+    if not survey_statuses and not modality_coverage and not neo_rec and not vet_rec:
         return candidate
 
     meta = dict(candidate.metadata)
     if survey_statuses:
         meta["survey_statuses"] = survey_statuses
+    if modality_coverage:
+        meta["modality_coverage"] = {str(k): str(v) for k, v in modality_coverage.items()}
 
     if neo_rec:
         variability: dict[str, Any] = {}
@@ -949,6 +1232,7 @@ def stage_plane_b_batch(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     staged_candidates: list[CandidateRecord] = []
+    payloads_by_candidate: dict[str, dict[str, dict[str, Any]]] = {}
     for cand in candidates:
         cand_in = input_dir / cand.candidate_id
         cand_in.mkdir(parents=True, exist_ok=True)
@@ -958,8 +1242,13 @@ def stage_plane_b_batch(
             payload = _read_raw_payload(artifact_store, run_id, cand.candidate_id, plugin)
             if payload is not None:
                 payloads_by_plugin[plugin] = payload
+        payloads_by_candidate[cand.candidate_id] = payloads_by_plugin
 
-        _stage_candidate_cutouts(cand, cand_in, payloads_by_plugin, artifact_store, run_id)
+        staged_bands = _stage_candidate_cutouts(
+            cand, cand_in, payloads_by_plugin, artifact_store, run_id
+        )
+        leg_rec = _first_record(payloads_by_plugin.get("legacy_dr10"))
+        verified_deblend_res = _resolve_verified_deblending_resolution(leg_rec, staged_bands)
 
         phot_points = _extract_photometry_from_surveys(cand, payloads_by_plugin)
         phot_path = cand_in / PHOTOMETRY_FILE
@@ -984,14 +1273,42 @@ def stage_plane_b_batch(
         blend_path = cand_in / BLEND_FILE
         if not blend_path.exists():
             blend_payload = _build_blend_payload(
-                cand, payloads_by_plugin, phot_points, astrometry_dict
+                cand,
+                payloads_by_plugin,
+                phot_points,
+                astrometry_dict,
+                verified_deblending_resolution_arcsec=verified_deblend_res,
             )
             blend_path.write_text(
                 json.dumps(blend_payload, allow_nan=False, sort_keys=True, indent=2) + "\n",
                 encoding="utf-8",
             )
 
-        staged_candidates.append(_enrich_candidate_metadata(cand, payloads_by_plugin))
+        coverage_doc = evaluate_modality_coverage(
+            candidate=cand,
+            payloads_by_plugin=payloads_by_plugin,
+            staged_bands=staged_bands,
+            phot_points=phot_points,
+            astrometry_dict=astrometry_dict,
+            verified_deblending_resolution_arcsec=verified_deblend_res,
+        )
+        (cand_in / COVERAGE_FILE).write_text(
+            json.dumps(coverage_doc, allow_nan=False, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        artifact_store.write_json(run_id, f"{cand.candidate_id}/{COVERAGE_FILE}", coverage_doc)
+
+        staged_candidates.append(
+            _enrich_candidate_metadata(
+                cand,
+                payloads_by_plugin,
+                modality_coverage=coverage_doc["modalities"],
+            )
+        )
+
+    if payloads_by_candidate:
+        health_doc = summarize_sub_source_health(payloads_by_candidate)
+        artifact_store.write_json(run_id, SUB_SOURCE_HEALTH_FILE, health_doc)
 
     request = SandboxBatchRequest(
         run_id=run_id,

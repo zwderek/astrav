@@ -4,15 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gzip
 import json
 import os
+import warnings
 import xml.etree.ElementTree as ET
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import httpx
+import numpy as np
+from astropy.io import fits
+from astropy.io.fits.verify import VerifyWarning
 
 from astrav.core.schemas import FetchStatus
+
+FITS_MAGIC_PREFIX = b"SIMPLE  ="
+GZIP_MAGIC_PREFIX = b"\x1f\x8b"
 
 
 class RetryableArchiveError(RuntimeError):
@@ -189,13 +198,94 @@ def parse_tabular_text(
     return FetchStatus.OK, rows
 
 
+def has_fits_magic(data: bytes) -> bool:
+    """Return True when raw or gzip-compressed bytes start with FITS ``SIMPLE  =`` magic."""
+    if not data:
+        return False
+    if data.startswith(FITS_MAGIC_PREFIX):
+        return True
+    if data.startswith(GZIP_MAGIC_PREFIX):
+        try:
+            with gzip.GzipFile(fileobj=BytesIO(data)) as gz:
+                prefix = gz.read(len(FITS_MAGIC_PREFIX))
+            return prefix.startswith(FITS_MAGIC_PREFIX)
+        except Exception:
+            return False
+    return False
+
+
+def fits_has_finite_pixels(source: bytes | str | Path) -> bool:
+    """Return True when a FITS file or buffer has valid FITS magic and at least one finite pixel."""
+    if isinstance(source, bytes):
+        if not has_fits_magic(source):
+            return False
+        raw = source
+        if raw.startswith(GZIP_MAGIC_PREFIX):
+            try:
+                raw = gzip.decompress(raw)
+            except Exception:
+                return False
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", VerifyWarning)
+                with fits.open(BytesIO(raw), memmap=False) as hdul:
+                    for hdu in hdul:
+                        if hdu.data is None:
+                            continue
+                        arr = np.asarray(hdu.data)
+                        if (
+                            arr.size > 0
+                            and np.issubdtype(arr.dtype, np.number)
+                            and bool(np.isfinite(arr).any())
+                        ):
+                            return True
+        except Exception:
+            return False
+        return False
+
+    path = Path(source)
+    if not path.is_file():
+        return False
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(64)
+    except OSError:
+        return False
+    if not has_fits_magic(head):
+        return False
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", VerifyWarning)
+            with fits.open(path, memmap=True) as hdul:
+                for hdu in hdul:
+                    if hdu.data is None:
+                        continue
+                    arr = np.asarray(hdu.data)
+                    if (
+                        arr.size > 0
+                        and np.issubdtype(arr.dtype, np.number)
+                        and bool(np.isfinite(arr).any())
+                    ):
+                        return True
+    except Exception:
+        return False
+    return False
+
+
+def _http_error_status(status_code: int) -> FetchStatus:
+    """Map non-retryable HTTP 4xx (excluding 408/429) to CLIENT_ERROR and 5xx to TIMEOUT."""
+    if 400 <= status_code < 500 and status_code not in (408, 429):
+        return FetchStatus.CLIENT_ERROR
+    return FetchStatus.TIMEOUT_UNVERIFIED
+
+
 def _classify_tap_response(
     resp: httpx.Response,
     *,
     maxrec: int,
 ) -> tuple[FetchStatus, list[dict[str, Any]]]:
     if resp.status_code >= 400:
-        return FetchStatus.TIMEOUT_UNVERIFIED, []
+        return _http_error_status(resp.status_code), []
     return parse_tabular_text(
         resp.text,
         content_type=resp.headers.get("content-type", ""),
@@ -286,9 +376,17 @@ class HttpxArchiveClient:
         timeout_s: float = 30.0,
     ) -> tuple[FetchStatus, dict[str, str]]:
         """Authenticate against a form login endpoint and return session cookies."""
-        resp = await self._request("POST", url, data=data, timeout_s=timeout_s)
+        resp = await self._request(
+            "POST",
+            url,
+            data=data,
+            timeout_s=timeout_s,
+            return_error_response=True,
+        )
         if resp is None:
             return FetchStatus.TIMEOUT_UNVERIFIED, {}
+        if resp.status_code >= 400:
+            return _http_error_status(resp.status_code), {}
         cookies = dict(resp.cookies.items())
         if self._client is not None:
             for k, v in self._client.cookies.items():
@@ -384,6 +482,7 @@ class HttpxArchiveClient:
             headers=headers,
             cookies=cookies,
             timeout_s=timeout_s,
+            return_error_response=True,
         )
         if resp is None:
             return FetchStatus.TIMEOUT_UNVERIFIED, []
@@ -428,6 +527,7 @@ class HttpxArchiveClient:
                 headers=headers,
                 cookies=cookies,
                 timeout_s=timeout_s,
+                return_error_response=True,
             )
             if resp is None:
                 return FetchStatus.TIMEOUT_UNVERIFIED, []
@@ -443,9 +543,12 @@ class HttpxArchiveClient:
             cookies=cookies,
             timeout_s=timeout_s,
             follow_redirects=False,
+            return_error_response=True,
         )
         if submit_resp is None:
             return FetchStatus.TIMEOUT_UNVERIFIED, []
+        if submit_resp.status_code >= 400:
+            return _http_error_status(submit_resp.status_code), []
 
         location = submit_resp.headers.get("Location") or submit_resp.headers.get("location")
         if not location:
@@ -505,7 +608,7 @@ class HttpxArchiveClient:
         cookies: dict[str, str] | None = None,
         timeout_s: float = 30.0,
     ) -> tuple[FetchStatus, bytes]:
-        """Fetch raw cutout/artifact bytes with timeout and 404 empty classification."""
+        """Fetch raw cutout/artifact bytes with explicit 4xx CLIENT_ERROR classification."""
         resp = await self._request(
             "GET",
             url,
@@ -513,12 +616,12 @@ class HttpxArchiveClient:
             headers=headers,
             cookies=cookies,
             timeout_s=timeout_s,
-            allow_404_empty=True,
+            return_error_response=True,
         )
         if resp is None:
             return FetchStatus.TIMEOUT_UNVERIFIED, b""
-        if resp.status_code == 404:
-            return FetchStatus.EMPTY_VERIFIED, b""
+        if resp.status_code >= 400:
+            return _http_error_status(resp.status_code), b""
         content = resp.content
         if not content:
             return FetchStatus.EMPTY_VERIFIED, b""
@@ -533,7 +636,7 @@ class HttpxArchiveClient:
         cookies: dict[str, str] | None = None,
         timeout_s: float = 30.0,
     ) -> tuple[FetchStatus, Any]:
-        """Fetch and decode a JSON REST endpoint with explicit quad-state status."""
+        """Fetch and decode a JSON REST endpoint with explicit 4xx CLIENT_ERROR status."""
         resp = await self._request(
             "GET",
             url,
@@ -541,16 +644,18 @@ class HttpxArchiveClient:
             headers=headers,
             cookies=cookies,
             timeout_s=timeout_s,
-            allow_404_empty=True,
+            return_error_response=True,
         )
         if resp is None:
             return FetchStatus.TIMEOUT_UNVERIFIED, None
-        if resp.status_code in (204, 404):
+        if resp.status_code == 204:
             return FetchStatus.EMPTY_VERIFIED, None
+        if resp.status_code >= 400:
+            return _http_error_status(resp.status_code), None
         text = resp.text.strip()
         if not text:
             return FetchStatus.EMPTY_VERIFIED, None
         try:
             return FetchStatus.OK, json.loads(text)
         except json.JSONDecodeError:
-            return FetchStatus.TIMEOUT_UNVERIFIED, None
+            return FetchStatus.CLIENT_ERROR, None

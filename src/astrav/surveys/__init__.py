@@ -1,7 +1,13 @@
 """Layer 4 Plane A survey harvesting, MOC routing, and bounded network tools."""
 
 from astrav.surveys.client import SurveyClient
-from astrav.surveys.http_archive import HttpxArchiveClient, RetryableArchiveError, load_env_secret
+from astrav.surveys.http_archive import (
+    HttpxArchiveClient,
+    RetryableArchiveError,
+    fits_has_finite_pixels,
+    has_fits_magic,
+    load_env_secret,
+)
 from astrav.surveys.moc_router import (
     EUCLID_DR1_MOC_FILENAME,
     MocSurveyRouter,
@@ -30,6 +36,8 @@ __all__ = [
     "SurveyClient",
     "build_network_survey_tools",
     "coerce_sky_angles",
+    "fits_has_finite_pixels",
+    "has_fits_magic",
     "healpix_nested_index",
     "icrs_to_galactic",
     "load_env_secret",

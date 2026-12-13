@@ -18,12 +18,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class FetchStatus(StrEnum):
-    """Quad-state archival fetch status for anti-truncation guarantees."""
+    """Archival fetch status for anti-truncation and fail-closed guarantees."""
 
     OK = "OK"
     EMPTY_VERIFIED = "EMPTY_VERIFIED"
     TIMEOUT_UNVERIFIED = "TIMEOUT_UNVERIFIED"
     TRUNCATED_ABORT = "TRUNCATED_ABORT"
+    CLIENT_ERROR = "CLIENT_ERROR"
 
 
 class JobStatus(StrEnum):

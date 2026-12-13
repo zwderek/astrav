@@ -157,12 +157,16 @@ def _aggregate_vetting_status(
     vals = list(sub_statuses.values())
     if any(s == FetchStatus.TRUNCATED_ABORT for s in vals):
         return FetchStatus.TRUNCATED_ABORT
-    if vals and all(s == FetchStatus.TIMEOUT_UNVERIFIED for s in vals):
+    failure_states = (FetchStatus.TIMEOUT_UNVERIFIED, FetchStatus.CLIENT_ERROR)
+    if vals and all(s in failure_states for s in vals):
+        if any(s == FetchStatus.TIMEOUT_UNVERIFIED for s in vals):
+            return FetchStatus.TIMEOUT_UNVERIFIED
+        return FetchStatus.CLIENT_ERROR
+    core_statuses = [sub_statuses.get(core) for core in CORE_VETTING_ARCHIVES]
+    if any(s == FetchStatus.TIMEOUT_UNVERIFIED for s in core_statuses):
         return FetchStatus.TIMEOUT_UNVERIFIED
-    if any(
-        sub_statuses.get(core) == FetchStatus.TIMEOUT_UNVERIFIED for core in CORE_VETTING_ARCHIVES
-    ):
-        return FetchStatus.TIMEOUT_UNVERIFIED
+    if any(s == FetchStatus.CLIENT_ERROR for s in core_statuses):
+        return FetchStatus.CLIENT_ERROR
     if total_matches > 0 or any(s == FetchStatus.OK for s in vals):
         return FetchStatus.OK
     return FetchStatus.EMPTY_VERIFIED
@@ -324,7 +328,7 @@ class VettingSurveyPlugin:
                 candidate_id=cid,
                 timeout_s=self.vetting_timeout_s,
             )
-            if primary.status != FetchStatus.TIMEOUT_UNVERIFIED:
+            if primary.status not in (FetchStatus.TIMEOUT_UNVERIFIED, FetchStatus.CLIENT_ERROR):
                 return primary
             return await self._query_tap_with_timeout(
                 client,
@@ -520,7 +524,7 @@ class VettingSurveyPlugin:
 
         # Record explicit per-archive warning for every unverified sub-archive.
         for arch_name, arch_status in sub_statuses.items():
-            if arch_status == FetchStatus.TIMEOUT_UNVERIFIED:
+            if arch_status in (FetchStatus.TIMEOUT_UNVERIFIED, FetchStatus.CLIENT_ERROR):
                 warnings.append(f"vetting_sub_archive_unverified:{arch_name}")
 
         total_matches = (

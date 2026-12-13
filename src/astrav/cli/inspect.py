@@ -35,6 +35,7 @@ def collect_run_inspection(
         "total_cost_usd": "0",
         "trial_chain_valid": True,
         "trial_rows": 0,
+        "sub_source_health": {},
         "recent_spans": [],
     }
     if db_path.is_file():
@@ -53,6 +54,12 @@ def collect_run_inspection(
                 }
                 for r in runs
             ]
+            for run_row in summary["runs"]:
+                health_path = db_path.parent / str(run_row["run_id"]) / "sub_source_health.json"
+                if health_path.is_file():
+                    summary["sub_source_health"][str(run_row["run_id"])] = json.loads(
+                        health_path.read_text(encoding="utf-8")
+                    )
             counts = conn.execute(
                 "SELECT status, COUNT(*) FROM candidate_jobs GROUP BY status ORDER BY status"
             ).fetchall()

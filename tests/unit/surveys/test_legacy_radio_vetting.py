@@ -75,6 +75,17 @@ def _make_radio_fits_bytes(
     return buf.getvalue()
 
 
+def _make_simple_fits_bytes(*, fill_nan: bool = False, size: int = 8) -> bytes:
+    data = (
+        np.full((size, size), np.nan, dtype=np.float32)
+        if fill_nan
+        else np.ones((size, size), dtype=np.float32)
+    )
+    buf = BytesIO()
+    fits.PrimaryHDU(data=data).writeto(buf)
+    return buf.getvalue()
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_legacy_waterfall_euclid_dr10_resid_and_deblending_resolution(tmp_path: Path) -> None:
@@ -85,6 +96,7 @@ async def test_legacy_waterfall_euclid_dr10_resid_and_deblending_resolution(tmp_
 
     cand = CandidateRecord(candidate_id="CH24_01", ra_deg=ra, dec_deg=dec)
     plugin = LegacyDr10SurveyPlugin(moc_dir=tmp_path, maxrec=50)
+    valid_fits = _make_simple_fits_bytes()
 
     with respx.mock(assert_all_called=True) as router:
         router.post(MAST_CAOM_TAP_URL).mock(
@@ -95,16 +107,10 @@ async def test_legacy_waterfall_euclid_dr10_resid_and_deblending_resolution(tmp_
         )
 
         def _hips_dispatch(request: httpx.Request) -> httpx.Response:
-            hips = request.url.params.get("hips", "")
-            if "Euclid" in hips:
-                return httpx.Response(200, content=b"EUCLID_FITS")
-            return httpx.Response(200, content=b"VHS_NIR_FITS")
+            return httpx.Response(200, content=valid_fits)
 
         def _legacy_dispatch(request: httpx.Request) -> httpx.Response:
-            layer = request.url.params.get("layer", "")
-            if "resid" in layer:
-                return httpx.Response(200, content=b"DR10_RESID_FITS")
-            return httpx.Response(200, content=b"DR10_FITS")
+            return httpx.Response(200, content=valid_fits)
 
         router.get(CDS_HIPS2FITS_URL).mock(side_effect=_hips_dispatch)
         router.get(LEGACY_CUTOUT_URL).mock(side_effect=_legacy_dispatch)
@@ -150,7 +156,9 @@ async def test_legacy_waterfall_decaps2_and_panstarrs1_fallback(tmp_path: Path) 
 
     with respx.mock(assert_all_called=True) as router:
         router.get(LEGACY_CUTOUT_URL).mock(return_value=httpx.Response(404))
-        router.get(CDS_HIPS2FITS_URL).mock(return_value=httpx.Response(200, content=b"PS1_FITS"))
+        router.get(CDS_HIPS2FITS_URL).mock(
+            return_value=httpx.Response(200, content=_make_simple_fits_bytes())
+        )
         async with httpx.AsyncClient() as http:
             client = SurveyClient(
                 archive_client=HttpxArchiveClient(http),
@@ -408,3 +416,131 @@ async def test_truncation_abort_enforced_across_harvesters(tmp_path: Path) -> No
     assert leg_payload.status == FetchStatus.TRUNCATED_ABORT
     assert rad_payload.status == FetchStatus.TRUNCATED_ABORT
     assert vet_payload.status == FetchStatus.TRUNCATED_ABORT
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_legacy_rejects_all_nan_euclid_and_falls_back_to_optical(tmp_path: Path) -> None:
+    """All-NaN Euclid cutout is rejected (no 0.16 arcsec claim) and Legacy DR10 sets resolution."""
+    ra, dec = 53.709826, -24.526501
+    euclid_cone = MocSurveyRouter.cone_moc(ra, dec, 1.0, max_depth=8)
+    euclid_cone.save(str(tmp_path / EUCLID_DR1_MOC_FILENAME), format="fits", overwrite=True)
+
+    cand = CandidateRecord(candidate_id="CH24_44", ra_deg=ra, dec_deg=dec)
+    plugin = LegacyDr10SurveyPlugin(moc_dir=tmp_path, check_hst_jwst=False)
+    nan_fits = _make_simple_fits_bytes(fill_nan=True)
+    valid_fits = _make_simple_fits_bytes(fill_nan=False)
+
+    def _hips_dispatch(request: httpx.Request) -> httpx.Response:
+        hips = request.url.params.get("hips", "")
+        if "Euclid" in hips:
+            return httpx.Response(200, content=nan_fits)
+        # VHS and 2MASS both return all-NaN so optical Legacy DR10 determines resolution.
+        return httpx.Response(200, content=nan_fits)
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get(CDS_HIPS2FITS_URL).mock(side_effect=_hips_dispatch)
+        router.get(LEGACY_CUTOUT_URL).mock(return_value=httpx.Response(200, content=valid_fits))
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache",
+            )
+            payload = await plugin.fetch(cand, client)
+
+    assert payload.status == FetchStatus.OK
+    rec = payload.records[0]
+    assert "euclid_dr1" not in rec["tiers_succeeded"]
+    assert "euclid_fits" not in payload.artifacts
+    assert rec["tier_statuses"]["euclid_dr1"] == "EMPTY_VERIFIED"
+    assert rec["best_tier"] == "legacy_dr10"
+    assert rec["deblending_resolution_arcsec"] == pytest.approx(
+        TIER_RESOLUTION_ARCSEC["legacy_dr10"]
+    )
+    assert any("euclid_dr1:zero_finite_pixels" in w for w in payload.warnings)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_radio_rejects_html_as_fits_and_fits_read_error_never_ok(tmp_path: Path) -> None:
+    """LoTSS HTML pages and unreadable/all-NaN FITS cutouts are never saved or marked OK."""
+    # Case 1: LoTSS returns generic HTML error page -> CLIENT_ERROR, no .bin cached, no OK.
+    custom_router = MocSurveyRouter()
+    custom_router.register_mask("vlass", lambda *_a: False)
+    custom_router.register_mask("racs", lambda *_a: False)
+    custom_router.register_mask("lotss", lambda *_a: True)
+
+    cand = CandidateRecord(candidate_id="LOTSS_HTML", ra_deg=150.0, dec_deg=25.0)
+    plugin = RadioCutoutSurveyPlugin(router=custom_router)
+    cache_dir = tmp_path / "cache_html"
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get(LOTSS_CUTOUT_ENDPOINT).mock(
+            return_value=httpx.Response(200, text="<html><body>500 error page</body></html>")
+        )
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=cache_dir,
+            )
+            p_html = await plugin.fetch(cand, client)
+
+    assert p_html.status == FetchStatus.CLIENT_ERROR
+    assert p_html.artifacts == {}
+    assert p_html.records[0]["surveys_succeeded"] == []
+    assert p_html.records[0]["per_survey"]["lotss"]["status"] == "CLIENT_ERROR"
+    assert not list(cache_dir.rglob("*.bin"))
+
+    # Case 2: LoTSS returns explicit out-of-footprint HTML -> EMPTY_VERIFIED, never saved.
+    cand_oof = CandidateRecord(candidate_id="LOTSS_OOF", ra_deg=151.0, dec_deg=25.0)
+    with respx.mock(assert_all_called=True) as router:
+        router.get(LOTSS_CUTOUT_ENDPOINT).mock(
+            return_value=httpx.Response(
+                200, text="<html><body>Position is not covered by LoTSS DR2</body></html>"
+            )
+        )
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache_oof",
+            )
+            p_oof = await plugin.fetch(cand_oof, client)
+
+    assert p_oof.status == FetchStatus.EMPTY_VERIFIED
+    assert p_oof.artifacts == {}
+    assert p_oof.records[0]["surveys_succeeded"] == []
+
+    # Case 3: Truncated FITS header with SIMPLE  = magic but corrupt body -> fits_read_error, != OK.
+    cand_bad = CandidateRecord(candidate_id="LOTSS_CORRUPT", ra_deg=152.0, dec_deg=25.0)
+    corrupt_fits = b"SIMPLE  =                    T / truncated corrupt fits"
+    with respx.mock(assert_all_called=True) as router:
+        router.get(LOTSS_CUTOUT_ENDPOINT).mock(
+            return_value=httpx.Response(200, content=corrupt_fits)
+        )
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache_corrupt",
+            )
+            p_corrupt = await plugin.fetch(cand_bad, client)
+
+    assert p_corrupt.status != FetchStatus.OK
+    assert p_corrupt.artifacts == {}
+    assert p_corrupt.records[0]["surveys_succeeded"] == []
+
+    # Case 4: Valid FITS with all-NaN pixels -> EMPTY_VERIFIED, never OK.
+    cand_nan = CandidateRecord(candidate_id="LOTSS_NAN", ra_deg=153.0, dec_deg=25.0)
+    with respx.mock(assert_all_called=True) as router:
+        router.get(LOTSS_CUTOUT_ENDPOINT).mock(
+            return_value=httpx.Response(200, content=_make_simple_fits_bytes(fill_nan=True))
+        )
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache_nan",
+            )
+            p_nan = await plugin.fetch(cand_nan, client)
+
+    assert p_nan.status == FetchStatus.EMPTY_VERIFIED
+    assert p_nan.artifacts == {}
+    assert p_nan.records[0]["surveys_succeeded"] == []

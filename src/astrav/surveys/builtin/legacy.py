@@ -11,6 +11,7 @@ from urllib.parse import quote
 from astrav.core.plugins import SurveyClientProtocol
 from astrav.core.schemas import CandidateRecord, FetchStatus, SurveyPayload
 from astrav.surveys.client import SurveyClient
+from astrav.surveys.http_archive import fits_has_finite_pixels, has_fits_magic
 from astrav.surveys.moc_router import MocSurveyRouter
 
 LEGACY_CUTOUT_URL = "https://www.legacysurvey.org/viewer/fits-cutout"
@@ -44,6 +45,7 @@ class _OpticalTierOutcome:
     optical_tier: str | None = None
     has_residual: bool = False
     timed_out: bool = False
+    client_error: bool = False
     query_sha256: str = ""
 
 
@@ -56,6 +58,7 @@ class _NirTierOutcome:
     artifacts: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     timed_out: bool = False
+    client_error: bool = False
     query_sha256: str = ""
 
 
@@ -139,6 +142,65 @@ class LegacyDr10SurveyPlugin:
         self.mast_timeout_s = mast_timeout_s
         self.maxrec = maxrec
 
+    async def _fetch_validated_fits_cutout(
+        self,
+        client: SurveyClientProtocol,
+        *,
+        survey_name: str,
+        host: str,
+        url: str,
+        candidate_id: str,
+        artifact_name: str,
+    ) -> SurveyPayload:
+        """Fetch a FITS cutout and require valid FITS magic and at least one finite pixel."""
+        if isinstance(client, SurveyClient):
+            payload = await client.fetch_cutout(
+                survey_name,
+                host,
+                url,
+                candidate_id=candidate_id,
+                artifact_name=artifact_name,
+                require_fits=True,
+            )
+        else:
+            payload = await client.fetch_cutout(
+                survey_name,
+                host,
+                url,
+                candidate_id=candidate_id,
+                artifact_name=artifact_name,
+            )
+        if payload.status != FetchStatus.OK or artifact_name not in payload.artifacts:
+            return payload
+
+        path = Path(payload.artifacts[artifact_name])
+        head = b""
+        try:
+            with path.open("rb") as handle:
+                head = handle.read(64)
+        except OSError:
+            head = b""
+        if not has_fits_magic(head):
+            path.unlink(missing_ok=True)
+            return payload.model_copy(
+                update={
+                    "status": FetchStatus.CLIENT_ERROR,
+                    "row_count": 0,
+                    "artifacts": {},
+                    "warnings": [*payload.warnings, f"{survey_name}:invalid_fits_magic"],
+                }
+            )
+        if not fits_has_finite_pixels(path):
+            return payload.model_copy(
+                update={
+                    "status": FetchStatus.EMPTY_VERIFIED,
+                    "row_count": 0,
+                    "artifacts": {},
+                    "warnings": [*payload.warnings, f"{survey_name}:zero_finite_pixels"],
+                }
+            )
+        return payload
+
     async def _run_optical(
         self,
         client: SurveyClientProtocol,
@@ -155,6 +217,7 @@ class LegacyDr10SurveyPlugin:
         optical_tier: str | None = None
         has_resid = False
         timed_out = False
+        client_error = False
         query_sha = ""
 
         if self.router.covers("legacy_dr10", ra, dec):
@@ -162,19 +225,21 @@ class LegacyDr10SurveyPlugin:
             leg_art = f"{cid}_legacy_dr10.fits"
             resid_art = f"{cid}_legacy_dr10_resid.fits"
             leg_p, resid_p = await asyncio.gather(
-                client.fetch_cutout(
-                    self.name,
-                    self.host,
-                    build_legacy_cutout_url(
+                self._fetch_validated_fits_cutout(
+                    client,
+                    survey_name=self.name,
+                    host=self.host,
+                    url=build_legacy_cutout_url(
                         ra_deg=ra, dec_deg=dec, size_px=self.size_px, layer=self.layer
                     ),
                     candidate_id=cid,
                     artifact_name=leg_art,
                 ),
-                client.fetch_cutout(
-                    f"{self.name}_resid",
-                    self.host,
-                    build_legacy_cutout_url(
+                self._fetch_validated_fits_cutout(
+                    client,
+                    survey_name=f"{self.name}_resid",
+                    host=self.host,
+                    url=build_legacy_cutout_url(
                         ra_deg=ra, dec_deg=dec, size_px=self.size_px, layer=self.residual_layer
                     ),
                     candidate_id=cid,
@@ -188,6 +253,8 @@ class LegacyDr10SurveyPlugin:
             warns.extend(resid_p.warnings)
             if leg_p.status == FetchStatus.TIMEOUT_UNVERIFIED:
                 timed_out = True
+            elif leg_p.status == FetchStatus.CLIENT_ERROR:
+                client_error = True
             elif leg_p.status == FetchStatus.OK and leg_art in leg_p.artifacts:
                 arts[leg_art] = leg_p.artifacts[leg_art]
                 arts["optical_fits"] = leg_p.artifacts[leg_art]
@@ -197,14 +264,17 @@ class LegacyDr10SurveyPlugin:
                     has_resid = True
                 elif resid_p.status == FetchStatus.TIMEOUT_UNVERIFIED:
                     timed_out = True
+                elif resid_p.status == FetchStatus.CLIENT_ERROR:
+                    client_error = True
 
         elif self.router.covers("decaps2", ra, dec):
             attempted.append("decaps2")
             decaps_art = f"{cid}_decaps2.fits"
-            decaps_p = await client.fetch_cutout(
-                "decaps2",
-                self.host,
-                build_legacy_cutout_url(
+            decaps_p = await self._fetch_validated_fits_cutout(
+                client,
+                survey_name="decaps2",
+                host=self.host,
+                url=build_legacy_cutout_url(
                     ra_deg=ra, dec_deg=dec, size_px=self.size_px, layer="decaps2"
                 ),
                 candidate_id=cid,
@@ -215,6 +285,8 @@ class LegacyDr10SurveyPlugin:
             warns.extend(decaps_p.warnings)
             if decaps_p.status == FetchStatus.TIMEOUT_UNVERIFIED:
                 timed_out = True
+            elif decaps_p.status == FetchStatus.CLIENT_ERROR:
+                client_error = True
             elif decaps_p.status == FetchStatus.OK and decaps_art in decaps_p.artifacts:
                 arts["optical_fits"] = decaps_p.artifacts[decaps_art]
                 optical_tier = "decaps2"
@@ -222,10 +294,11 @@ class LegacyDr10SurveyPlugin:
         if optical_tier is None and self.router.covers("panstarrs1", ra, dec):
             attempted.append("panstarrs1")
             ps1_art = f"{cid}_panstarrs1.fits"
-            ps1_p = await client.fetch_cutout(
-                "panstarrs1",
-                "alasky.cds.unistra.fr",
-                build_hips2fits_url(
+            ps1_p = await self._fetch_validated_fits_cutout(
+                client,
+                survey_name="panstarrs1",
+                host="alasky.cds.unistra.fr",
+                url=build_hips2fits_url(
                     PANSTARRS1_I_HIPS,
                     ra_deg=ra,
                     dec_deg=dec,
@@ -241,6 +314,8 @@ class LegacyDr10SurveyPlugin:
             warns.extend(ps1_p.warnings)
             if ps1_p.status == FetchStatus.TIMEOUT_UNVERIFIED:
                 timed_out = True
+            elif ps1_p.status == FetchStatus.CLIENT_ERROR:
+                client_error = True
             elif ps1_p.status == FetchStatus.OK and ps1_art in ps1_p.artifacts:
                 arts["optical_fits"] = ps1_p.artifacts[ps1_art]
                 optical_tier = "panstarrs1"
@@ -253,6 +328,7 @@ class LegacyDr10SurveyPlugin:
             optical_tier=optical_tier,
             has_residual=has_resid,
             timed_out=timed_out,
+            client_error=client_error,
             query_sha256=query_sha,
         )
 
@@ -270,10 +346,11 @@ class LegacyDr10SurveyPlugin:
         nir_hips = VHS_KS_HIPS if dec <= 0.0 else UKIDSS_K_HIPS
         nir_sub = "vhs" if dec <= 0.0 else "ukidss"
         nir_art = f"{cid}_{nir_sub}_nir.fits"
-        nir_p = await client.fetch_cutout(
-            f"vhs_ukidss_{nir_sub}",
-            "alasky.cds.unistra.fr",
-            build_hips2fits_url(
+        nir_p = await self._fetch_validated_fits_cutout(
+            client,
+            survey_name=f"vhs_ukidss_{nir_sub}",
+            host="alasky.cds.unistra.fr",
+            url=build_hips2fits_url(
                 nir_hips,
                 ra_deg=ra,
                 dec_deg=dec,
@@ -299,10 +376,11 @@ class LegacyDr10SurveyPlugin:
             )
 
         tmass_art = f"{cid}_2mass_nir.fits"
-        tm_p = await client.fetch_cutout(
-            "2mass_k",
-            "alasky.cds.unistra.fr",
-            build_hips2fits_url(
+        tm_p = await self._fetch_validated_fits_cutout(
+            client,
+            survey_name="2mass_k",
+            host="alasky.cds.unistra.fr",
+            url=build_hips2fits_url(
                 TWOMASS_K_HIPS,
                 ra_deg=ra,
                 dec_deg=dec,
@@ -331,11 +409,15 @@ class LegacyDr10SurveyPlugin:
             nir_p.status == FetchStatus.TIMEOUT_UNVERIFIED
             or tm_p.status == FetchStatus.TIMEOUT_UNVERIFIED
         )
+        client_error = (
+            nir_p.status == FetchStatus.CLIENT_ERROR or tm_p.status == FetchStatus.CLIENT_ERROR
+        )
         return _NirTierOutcome(
             attempted=True,
             statuses=statuses,
             warnings=warns,
             timed_out=timed_out,
+            client_error=client_error,
             query_sha256=nir_p.query_sha256,
         )
 
@@ -378,10 +460,11 @@ class LegacyDr10SurveyPlugin:
         async def _run_euclid() -> SurveyPayload | None:
             if not euclid_covered:
                 return None
-            return await client.fetch_cutout(
-                "euclid_dr1",
-                "alasky.cds.unistra.fr",
-                build_hips2fits_url(
+            return await self._fetch_validated_fits_cutout(
+                client,
+                survey_name="euclid_dr1",
+                host="alasky.cds.unistra.fr",
+                url=build_hips2fits_url(
                     EUCLID_VIS_HIPS,
                     ra_deg=ra,
                     dec_deg=dec,
@@ -408,6 +491,7 @@ class LegacyDr10SurveyPlugin:
         query_sha = ""
         saw_truncated = False
         saw_timeout = False
+        saw_client_error = False
         hst_obs_count = 0
         jwst_obs_count = 0
 
@@ -420,6 +504,8 @@ class LegacyDr10SurveyPlugin:
                 saw_truncated = True
             elif mast_payload.status == FetchStatus.TIMEOUT_UNVERIFIED:
                 saw_timeout = True
+            elif mast_payload.status == FetchStatus.CLIENT_ERROR:
+                saw_client_error = True
             elif mast_payload.status == FetchStatus.OK:
                 for row in mast_payload.records:
                     coll = str(row.get("obs_collection", "")).upper()
@@ -440,6 +526,8 @@ class LegacyDr10SurveyPlugin:
             e_art = f"{cid}_euclid_dr1.fits"
             if euclid_payload.status == FetchStatus.TIMEOUT_UNVERIFIED:
                 saw_timeout = True
+            elif euclid_payload.status == FetchStatus.CLIENT_ERROR:
+                saw_client_error = True
             elif euclid_payload.status == FetchStatus.OK and e_art in euclid_payload.artifacts:
                 artifacts["euclid_fits"] = euclid_payload.artifacts[e_art]
                 tiers_succeeded.append("euclid_dr1")
@@ -451,6 +539,8 @@ class LegacyDr10SurveyPlugin:
         query_sha = query_sha or opt_res.query_sha256
         if opt_res.timed_out:
             saw_timeout = True
+        if opt_res.client_error:
+            saw_client_error = True
         if opt_res.optical_tier is not None:
             tiers_succeeded.append(opt_res.optical_tier)
 
@@ -462,6 +552,8 @@ class LegacyDr10SurveyPlugin:
             query_sha = query_sha or nir_res.query_sha256
             if nir_res.timed_out:
                 saw_timeout = True
+            if nir_res.client_error:
+                saw_client_error = True
             if nir_res.resolution_key is not None:
                 tiers_succeeded.append(nir_res.resolution_key)
 
@@ -478,6 +570,8 @@ class LegacyDr10SurveyPlugin:
             status = FetchStatus.OK
         elif saw_timeout:
             status = FetchStatus.TIMEOUT_UNVERIFIED
+        elif saw_client_error:
+            status = FetchStatus.CLIENT_ERROR
         else:
             status = FetchStatus.EMPTY_VERIFIED
 

@@ -1,4 +1,4 @@
-"""Plain ~60-LOC typed async ``CandidatePipeline`` with ``VerifiedRefereeHandoff`` gate."""
+"""Plain ~80-LOC typed async ``CandidatePipeline`` with ``VerifiedRefereeHandoff`` gate."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from astrav.core.schemas import (
     VerifiedRefereeHandoff,
 )
 from astrav.guardrails.provenance import mint_verified_handoff
+from astrav.pipeline.stubs import UNVERIFIED_FETCH_STATUSES, missing_required_veto_modalities
 from astrav.stores.ledgers import CostLedgerProtocol
 
 
@@ -31,6 +32,41 @@ class Stage(StrEnum):
 
 
 PhysicsFn = Callable[[CandidateRecord], EvidencePacket | Awaitable[EvidencePacket]]
+
+
+def _enforce_fail_closed_verdict(
+    cand: CandidateRecord,
+    packet: EvidencePacket,
+    referee: RefereeVerdict,
+) -> RefereeVerdict:
+    """Block clean pass verdicts when required veto modalities or survey statuses fail closed."""
+    missing = missing_required_veto_modalities(packet, cand)
+    if missing and referee.verdict in (
+        VerdictCode.DETERMINISTIC_ONLY,
+        VerdictCode.ESCALATE_TIER4,
+    ):
+        return referee.model_copy(
+            update={
+                "verdict": VerdictCode.NEEDS_MORE_DATA,
+                "rationale": (
+                    "Fail-closed gate blocked pass verdict due to incomplete veto modalities: "
+                    f"{', '.join(missing)}."
+                ),
+            }
+        )
+    if referee.verdict == VerdictCode.DETERMINISTIC_ONLY and any(
+        status in UNVERIFIED_FETCH_STATUSES for status in packet.survey_statuses.values()
+    ):
+        return referee.model_copy(
+            update={
+                "verdict": VerdictCode.ARCHIVALLY_UNRESOLVABLE,
+                "rationale": (
+                    "Fail-closed gate mapped deterministic pass with unverified survey status "
+                    "to ARCHIVALLY_UNRESOLVABLE."
+                ),
+            }
+        )
+    return referee
 
 
 class CandidatePipeline:
@@ -101,8 +137,14 @@ class CandidatePipeline:
                 RefereeVerdict,
                 lambda h=handoff: self.runner.run_tier3_referee(h),
             )
-            if referee.verdict != VerdictCode.NEEDS_MORE_DATA or attempt >= self.max_referee_loops:
-                return CandidateVerdict.finalize(cand, packet, handoff, referee)
+            missing_modalities = missing_required_veto_modalities(packet, cand)
+            if (
+                referee.verdict != VerdictCode.NEEDS_MORE_DATA
+                or attempt >= self.max_referee_loops
+                or (referee.followup_request is None and bool(missing_modalities))
+            ):
+                guarded = _enforce_fail_closed_verdict(cand, packet, referee)
+                return CandidateVerdict.finalize(cand, packet, handoff, guarded)
             packet = await self.store.run_bounded_followup(cand, packet, referee.followup_request)
 
         raise AssertionError("Unreachable")

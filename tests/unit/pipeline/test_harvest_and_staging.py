@@ -23,11 +23,17 @@ from astrav.core.plugins import (
 )
 from astrav.core.schemas import (
     CandidateRecord,
+    ClearanceResult,
+    EvidencePacket,
     FetchStatus,
+    ForensicDossier,
     JobStatus,
+    RefereeVerdict,
     SandboxBatchRequest,
     SandboxBatchResult,
     SurveyPayload,
+    VerdictCode,
+    VerifiedRefereeHandoff,
 )
 from astrav.core.settings import AstraSettings, ComputeSettings, StorageSettings
 from astrav.guardrails import ASTROMETRY_FILE, BLEND_FILE, CONTACT_SHEETS_DIR, PHOTOMETRY_FILE
@@ -35,9 +41,18 @@ from astrav.guardrails.cli import run_batch as run_plane_b_batch
 from astrav.guardrails.cutouts import MAX_CONTACT_SHEET_PX, MAX_CUTOUT_SIDE_PX, load_cutout
 from astrav.pipeline import runtime as pipeline_runtime
 from astrav.pipeline.harvest import harvest_batch, harvest_candidate, select_covering_plugins
+from astrav.pipeline.orchestrator import CandidatePipeline
 from astrav.pipeline.runtime import build_runtime
-from astrav.pipeline.staging import execute_plane_b_batch, stage_plane_b_batch
+from astrav.pipeline.staging import (
+    COVERAGE_FILE,
+    SUB_SOURCE_HEALTH_FILE,
+    execute_plane_b_batch,
+    stage_plane_b_batch,
+    summarize_sub_source_health,
+)
+from astrav.pipeline.stubs import NullDeterministicRunner
 from astrav.stores.artifacts import FsspecS3ArtifactStore, LocalArtifactStore
+from astrav.stores.ledgers import InMemoryCostLedger
 from astrav.stores.state_sqlite import SqliteStateStore
 from astrav.surveys.client import SurveyClient
 from astrav.surveys.moc_router import MocSurveyRouter
@@ -760,5 +775,339 @@ async def test_remote_fsspec_artifact_store_cutout_persistence_and_scaled_fits(
         assert staged_cutout.is_file()
         assert load_cutout(staged_cutout).shape == (32, 32)
         assert req.candidates[0].metadata["survey_statuses"] == {"legacy_dr10": "OK"}
+        assert remote_store.exists(remote_store.resolve_uri("remote_run", f"C_REM/{COVERAGE_FILE}"))
+    finally:
+        state.close()
+
+
+def test_fail_closed_nan_euclid_guard_and_html_cutout_rejection(tmp_path: Path) -> None:
+    """Dropped all-NaN Euclid cutouts never leak ``0.16\"`` and HTML blobs never stage as FITS."""
+    run_id = "fail_closed_stage"
+    art = LocalArtifactStore(tmp_path / "runs")
+    blobs = tmp_path / "blobs"
+    blobs.mkdir(parents=True)
+
+    nan_euclid = blobs / "nan_euclid.fits"
+    fits.PrimaryHDU(np.full((16, 16), np.nan, dtype=np.float32)).writeto(nan_euclid)
+
+    valid_opt = blobs / "valid_ls_dr10.fits"
+    fits.PrimaryHDU(_gaussian_2d(16, 500.0).astype(np.float32)).writeto(valid_opt)
+
+    html_radio = blobs / "lotss_error.fits"
+    html_radio.write_text("<html><body>502 Bad Gateway</body></html>", encoding="utf-8")
+
+    cand_fallback = CandidateRecord(candidate_id="C_FALLBACK", ra_deg=40.0, dec_deg=10.0)
+    cand_nan_only = CandidateRecord(candidate_id="C_NAN_ONLY", ra_deg=41.0, dec_deg=11.0)
+
+    art.write_json(
+        run_id,
+        "C_FALLBACK/raw/gaia_dr4.json",
+        {"status": "OK", "records": [{"phot_g_mean_mag": 14.0, "bp_rp": 0.8, "parallax": 1.1}]},
+    )
+    art.write_json(
+        run_id,
+        "C_FALLBACK/raw/neowise.json",
+        {"status": "OK", "records": [{"w1mpro": 12.5, "w2mpro": 12.5, "ph_qual": "AAUU"}]},
+    )
+    art.write_json(
+        run_id,
+        "C_FALLBACK/raw/legacy_dr10.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "best_tier": "euclid_dr1",
+                    "deblending_resolution_arcsec": 0.16,
+                    "optical_tier": "legacy_dr10",
+                    "tier_statuses": {"euclid_dr1": "CLIENT_ERROR", "legacy_dr10": "OK"},
+                }
+            ],
+            "artifacts": {
+                "euclid_fits": str(nan_euclid),
+                "optical_fits": str(valid_opt),
+            },
+        },
+    )
+    art.write_json(
+        run_id,
+        "C_FALLBACK/raw/radio_cutout.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "primary_survey": "lotss",
+                    "per_survey": {"lotss": {"status": "CLIENT_ERROR"}},
+                }
+            ],
+            "artifacts": {"radio_fits": str(html_radio)},
+        },
+    )
+
+    art.write_json(
+        run_id,
+        "C_NAN_ONLY/raw/legacy_dr10.json",
+        {
+            "status": "CLIENT_ERROR",
+            "records": [
+                {
+                    "best_tier": "euclid_dr1",
+                    "deblending_resolution_arcsec": 0.16,
+                    "tier_statuses": {"euclid_dr1": "CLIENT_ERROR"},
+                }
+            ],
+            "artifacts": {"euclid_fits": str(nan_euclid)},
+        },
+    )
+
+    in_dir = tmp_path / "runs" / run_id / "sandbox_in"
+    out_dir = tmp_path / "runs" / run_id / "sandbox_out"
+    req = stage_plane_b_batch(
+        run_id=run_id,
+        candidates=[cand_fallback, cand_nan_only],
+        artifact_store=art,
+        input_dir=in_dir,
+        output_dir=out_dir,
+    )
+
+    # Candidate A: all-NaN Euclid and HTML radio rejected; falls back to Legacy DR10 1.10".
+    assert not (in_dir / "C_FALLBACK" / "euclid_vis.fits.fz").exists()
+    assert not (in_dir / "C_FALLBACK" / "lotss.fits.fz").exists()
+    assert (in_dir / "C_FALLBACK" / "ls_dr10.fits.fz").is_file()
+    blend_fb = json.loads((in_dir / "C_FALLBACK" / BLEND_FILE).read_text(encoding="utf-8"))
+    assert blend_fb["deblending_resolution_arcsec"] == pytest.approx(1.1)
+
+    cov_fb = json.loads((in_dir / "C_FALLBACK" / COVERAGE_FILE).read_text(encoding="utf-8"))
+    assert cov_fb["modalities"] == {
+        "astrometry": "EXECUTED",
+        "photometry": "EXECUTED",
+        "optical_deblending": "EXECUTED",
+        "radio": "UNVERIFIED",
+        "vetting": "NOT_RUN",
+    }
+    assert cov_fb["all_required_vetoes_executed"] is False
+    assert art.exists(art.resolve_uri(run_id, f"C_FALLBACK/{COVERAGE_FILE}"))
+
+    # Candidate B: zero finite optical/Euclid cutouts -> deblending_resolution_arcsec omitted.
+    blend_nan = json.loads((in_dir / "C_NAN_ONLY" / BLEND_FILE).read_text(encoding="utf-8"))
+    assert "deblending_resolution_arcsec" not in blend_nan
+    cov_nan = req.candidates[1].metadata["modality_coverage"]
+    assert cov_nan["optical_deblending"] == "UNVERIFIED"
+    assert cov_nan["astrometry"] == "NOT_RUN"
+    assert cov_nan["photometry"] == "NOT_RUN"
+    assert cov_nan["radio"] == "NOT_RUN"
+
+    health = art.read_json(art.resolve_uri(run_id, SUB_SOURCE_HEALTH_FILE))
+    assert health["legacy_dr10.euclid_dr1"]["CLIENT_ERROR"] == 2
+    assert health["legacy_dr10.euclid_dr1"]["failure_rate"] == pytest.approx(1.0)
+    assert health["radio_cutout.lotss"]["CLIENT_ERROR"] == 1
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_verdicts_client_error_and_sub_source_health(tmp_path: Path) -> None:
+    """``NullDeterministicRunner`` and ``CandidatePipeline`` enforce fail-closed verdicts."""
+    health = summarize_sub_source_health(
+        [
+            {
+                "gaia_dr4": {"status": "OK"},
+                "neowise": {"status": "TRUNCATED_ABORT"},
+                "radio_cutout": {
+                    "status": "CLIENT_ERROR",
+                    "records": [
+                        {
+                            "per_survey": {
+                                "vlass": {"status": "TIMEOUT_UNVERIFIED"},
+                                "lotss": {"status": "CLIENT_ERROR"},
+                            }
+                        }
+                    ],
+                },
+                "vetting": {
+                    "status": "EMPTY_VERIFIED",
+                    "records": [
+                        {"sub_statuses": {"simbad": "EMPTY_VERIFIED", "vsx": "CLIENT_ERROR"}}
+                    ],
+                },
+            },
+            {
+                "gaia_dr4": {"status": "OK"},
+                "neowise": {"status": "OK"},
+                "radio_cutout": {
+                    "status": "EMPTY_VERIFIED",
+                    "records": [{"per_survey": {"vlass": {"status": "EMPTY_VERIFIED"}}}],
+                },
+                "vetting": {
+                    "status": "OK",
+                    "records": [{"sub_statuses": {"simbad": "OK", "vsx": "OK"}}],
+                },
+            },
+        ]
+    )
+    assert health["neowise"] == {
+        "total": 2,
+        "OK": 1,
+        "EMPTY_VERIFIED": 0,
+        "TIMEOUT_UNVERIFIED": 0,
+        "CLIENT_ERROR": 0,
+        "TRUNCATED_ABORT": 1,
+        "failure_count": 1,
+        "failure_rate": 0.5,
+    }
+    assert health["radio_cutout.lotss"]["CLIENT_ERROR"] == 1
+    assert health["vetting.vsx"]["failure_rate"] == pytest.approx(0.5)
+
+    _, state = _make_store(tmp_path, run_id="verdict_run")
+    ledger = InMemoryCostLedger()
+    null_runner = NullDeterministicRunner()
+
+    class _OptimisticPassRunner:
+        async def run_tier2a_clearance(self, packet: EvidencePacket) -> ClearanceResult:
+            return ClearanceResult(
+                candidate_id=packet.candidate.candidate_id,
+                is_cleared_known_mimic=False,
+                confidence=0.9,
+                citations=[f"run:{packet.run_id}"],
+                rationale="No mimic flag.",
+            )
+
+        async def run_tier2b_dossier(
+            self,
+            packet: EvidencePacket,
+            *,
+            attempt: int,
+        ) -> ForensicDossier:
+            return ForensicDossier(
+                candidate_id=packet.candidate.candidate_id,
+                attempt=attempt,
+                summary="Attempted optimistic escalation despite missing radio veto.",
+                hypotheses=["Candidate excess."],
+                claimed_numbers=[],
+                citations=[f"run:{packet.run_id}"],
+                recommended_verdict=VerdictCode.ESCALATE_TIER4,
+            )
+
+        async def run_tier3_referee(self, handoff: VerifiedRefereeHandoff) -> RefereeVerdict:
+            return RefereeVerdict(
+                candidate_id=handoff.candidate_id,
+                attempt=handoff.attempt,
+                verdict=VerdictCode.ESCALATE_TIER4,
+                confidence=0.9,
+                rationale="Optimistic pass.",
+                citations=[f"provenance:{handoff.provenance_sha256}"],
+            )
+
+    try:
+        # 1. Incomplete required veto modality -> NEEDS_MORE_DATA under NullDeterministicRunner.
+        cand_unv = CandidateRecord(
+            candidate_id="C_UNVERIFIED_RADIO",
+            ra_deg=10.0,
+            dec_deg=5.0,
+            metadata={
+                "modality_coverage": {
+                    "astrometry": "EXECUTED",
+                    "photometry": "EXECUTED",
+                    "optical_deblending": "EXECUTED",
+                    "radio": "UNVERIFIED",
+                    "vetting": "EXECUTED",
+                }
+            },
+        )
+        pkt_unv = EvidencePacket(
+            candidate=cand_unv,
+            run_id="verdict_run",
+            survey_statuses={"gaia_dr4": FetchStatus.OK, "radio_cutout": FetchStatus.CLIENT_ERROR},
+            metrics={"delta_bic": 18.5},
+            provenance_numbers={"delta_bic": 18.5},
+            artifact_manifest_sha256="b" * 64,
+        )
+        v_null = await CandidatePipeline(
+            store=state,
+            runner=null_runner,
+            ledger=ledger,
+            physics_fn=lambda _c: pkt_unv,
+        ).run(cand_unv)
+        assert v_null.verdict == VerdictCode.NEEDS_MORE_DATA
+
+        # 2. CandidatePipeline also blocks an optimistic runner from escalating on NOT_RUN veto.
+        cand_opt = CandidateRecord(
+            candidate_id="C_NOT_RUN_OPTICAL",
+            ra_deg=12.0,
+            dec_deg=6.0,
+            metadata={
+                "modality_coverage": {
+                    "astrometry": "EXECUTED",
+                    "photometry": "EXECUTED",
+                    "optical_deblending": "NOT_RUN",
+                    "radio": "EXECUTED",
+                    "vetting": "EXECUTED",
+                }
+            },
+        )
+        pkt_opt = EvidencePacket(
+            candidate=cand_opt,
+            run_id="verdict_run",
+            survey_statuses={"gaia_dr4": FetchStatus.OK},
+            metrics={"delta_bic": 22.0},
+            provenance_numbers={"delta_bic": 22.0},
+            artifact_manifest_sha256="c" * 64,
+        )
+        v_guarded = await CandidatePipeline(
+            store=state,
+            runner=_OptimisticPassRunner(),
+            ledger=ledger,
+            physics_fn=lambda _c: pkt_opt,
+        ).run(cand_opt)
+        assert v_guarded.verdict == VerdictCode.NEEDS_MORE_DATA
+
+        # 3. Backward-compatible packet without modality_coverage maps CLIENT_ERROR -> unresolvable.
+        cand_legacy = CandidateRecord(candidate_id="C_CLIENT_ERR", ra_deg=15.0, dec_deg=-2.0)
+        pkt_legacy = EvidencePacket(
+            candidate=cand_legacy,
+            run_id="verdict_run",
+            survey_statuses={"gaia_dr4": FetchStatus.OK, "radio_cutout": FetchStatus.CLIENT_ERROR},
+            metrics={"delta_bic": 9.0},
+            provenance_numbers={"delta_bic": 9.0},
+            artifact_manifest_sha256="d" * 64,
+        )
+        v_legacy = await CandidatePipeline(
+            store=state,
+            runner=null_runner,
+            ledger=ledger,
+            physics_fn=lambda _c: pkt_legacy,
+        ).run(cand_legacy)
+        assert v_legacy.verdict == VerdictCode.ARCHIVALLY_UNRESOLVABLE
+
+        # 4. All required veto modalities EXECUTED + clean statuses -> DETERMINISTIC_ONLY.
+        cand_ok = CandidateRecord(
+            candidate_id="C_ALL_EXECUTED",
+            ra_deg=20.0,
+            dec_deg=1.0,
+            metadata={
+                "modality_coverage": {
+                    "astrometry": "EXECUTED",
+                    "photometry": "EXECUTED",
+                    "optical_deblending": "EXECUTED",
+                    "radio": "EXECUTED",
+                    "vetting": "EXECUTED",
+                }
+            },
+        )
+        pkt_ok = EvidencePacket(
+            candidate=cand_ok,
+            run_id="verdict_run",
+            survey_statuses={
+                "gaia_dr4": FetchStatus.OK,
+                "radio_cutout": FetchStatus.EMPTY_VERIFIED,
+            },
+            metrics={"delta_bic": 30.0},
+            provenance_numbers={"delta_bic": 30.0},
+            artifact_manifest_sha256="e" * 64,
+        )
+        v_ok = await CandidatePipeline(
+            store=state,
+            runner=null_runner,
+            ledger=ledger,
+            physics_fn=lambda _c: pkt_ok,
+        ).run(cand_ok)
+        assert v_ok.verdict == VerdictCode.DETERMINISTIC_ONLY
     finally:
         state.close()

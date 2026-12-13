@@ -274,6 +274,85 @@ async def test_http_400_tap_votable_fallback_and_non_retryable_status_no_crash(
 
 
 @pytest.mark.unit
+@pytest.mark.asyncio
+async def test_http_4xx_maps_to_client_error_across_transports_and_fits_helpers(
+    tmp_path: Path,
+) -> None:
+    """Non-retryable HTTP 4xx maps to CLIENT_ERROR across TAP/Gator/SCS/JSON/bytes."""
+    import gzip
+    from io import BytesIO
+
+    import numpy as np
+    from astropy.io import fits
+
+    from astrav.surveys.http_archive import fits_has_finite_pixels, has_fits_magic
+
+    buf_ok = BytesIO()
+    fits.PrimaryHDU(data=np.ones((4, 4), dtype=np.float32)).writeto(buf_ok)
+    fits_ok_bytes = buf_ok.getvalue()
+    fits_gz_bytes = gzip.compress(fits_ok_bytes)
+
+    buf_nan = BytesIO()
+    fits.PrimaryHDU(data=np.full((4, 4), np.nan, dtype=np.float32)).writeto(buf_nan)
+    fits_nan_bytes = buf_nan.getvalue()
+
+    assert has_fits_magic(fits_ok_bytes) is True
+    assert has_fits_magic(fits_gz_bytes) is True
+    assert has_fits_magic(b"<!doctype html><html>error</html>") is False
+    assert has_fits_magic(b"\x1f\x8bcorrupt") is False
+    assert fits_has_finite_pixels(fits_ok_bytes) is True
+    assert fits_has_finite_pixels(fits_gz_bytes) is True
+    assert fits_has_finite_pixels(fits_nan_bytes) is False
+    assert fits_has_finite_pixels(b"<html>not fits</html>") is False
+
+    tap_url = "https://example.org/tap/sync"
+    gator_url = "https://example.org/gator"
+    scs_url = "https://example.org/scs"
+    json_url = "https://example.org/api/query"
+    cut_url = "https://example.org/cutout.fits"
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(tap_url).mock(return_value=httpx.Response(403, text="Forbidden"))
+        router.get(gator_url).mock(return_value=httpx.Response(400, text="Bad catalog"))
+        router.get(scs_url).mock(return_value=httpx.Response(404, text="Not found"))
+        router.get(json_url).mock(return_value=httpx.Response(422, text="Bad param"))
+        router.get(cut_url).mock(return_value=httpx.Response(404, text="Missing cutout"))
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache",
+                max_retries=0,
+            )
+            r_tap = await client.query_tap(
+                "t", "example.org", tap_url, "SELECT 1", candidate_id="c1", maxrec=5
+            )
+            r_gator = await client.query_gator(
+                "g", "example.org", gator_url, {"catalog": "bad"}, candidate_id="c1", maxrec=5
+            )
+            r_scs = await client.query_scs(
+                "s", "example.org", scs_url, {"RA": "1"}, candidate_id="c1", maxrec=5
+            )
+            r_json = await client.fetch_json(
+                "j", "example.org", json_url, candidate_id="c1", params={"q": "x"}
+            )
+            r_cut = await client.fetch_cutout(
+                "c",
+                "example.org",
+                cut_url,
+                candidate_id="c1",
+                artifact_name="c1.fits",
+                require_fits=True,
+            )
+
+    assert r_tap.status == FetchStatus.CLIENT_ERROR
+    assert r_gator.status == FetchStatus.CLIENT_ERROR
+    assert r_scs.status == FetchStatus.CLIENT_ERROR
+    assert r_json.status == FetchStatus.CLIENT_ERROR
+    assert r_cut.status == FetchStatus.CLIENT_ERROR
+    assert r_cut.artifacts == {}
+
+
+@pytest.mark.unit
 def test_moc_survey_router_and_network_tool_bounds(tmp_path: Path) -> None:
     """Verify ``MocSurveyRouter`` (with astropy Longitude/Latitude) and ``radius_arcsec <= 120``."""
     router = MocSurveyRouter()

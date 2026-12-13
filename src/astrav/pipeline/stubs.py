@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from astrav.core.schemas import (
+    CandidateRecord,
     ClaimedNumber,
     ClearanceResult,
     EvidencePacket,
@@ -12,6 +15,33 @@ from astrav.core.schemas import (
     VerdictCode,
     VerifiedRefereeHandoff,
 )
+from astrav.pipeline.staging import REQUIRED_VETO_MODALITIES
+
+UNVERIFIED_FETCH_STATUSES: frozenset[FetchStatus] = frozenset(
+    {
+        FetchStatus.TIMEOUT_UNVERIFIED,
+        FetchStatus.TRUNCATED_ABORT,
+        FetchStatus.CLIENT_ERROR,
+    }
+)
+
+
+def missing_required_veto_modalities(
+    packet: EvidencePacket,
+    candidate: CandidateRecord | None = None,
+) -> list[str]:
+    """Return required veto modalities in ``modality_coverage`` that are not ``EXECUTED``."""
+    raw = packet.candidate.metadata.get("modality_coverage")
+    if not isinstance(raw, Mapping) and candidate is not None:
+        raw = candidate.metadata.get("modality_coverage")
+    if not isinstance(raw, Mapping):
+        return []
+    missing: list[str] = []
+    for modality in REQUIRED_VETO_MODALITIES:
+        state = str(raw.get(modality, "NOT_RUN")).strip().upper()
+        if state != "EXECUTED":
+            missing.append(f"{modality}:{state}")
+    return missing
 
 
 class NullDeterministicRunner:
@@ -47,24 +77,40 @@ class NullDeterministicRunner:
         *,
         attempt: int,
     ) -> ForensicDossier:
-        """Build a zero-LLM ``ForensicDossier`` strictly grounded in ``packet.metrics``."""
+        """Build a fail-closed zero-LLM ``ForensicDossier`` grounded in ``packet.metrics``."""
+        missing_modalities = missing_required_veto_modalities(packet)
         unresolvable = any(
-            status in (FetchStatus.TIMEOUT_UNVERIFIED, FetchStatus.TRUNCATED_ABORT)
-            for status in packet.survey_statuses.values()
+            status in UNVERIFIED_FETCH_STATUSES for status in packet.survey_statuses.values()
         )
         claimed = [
             ClaimedNumber(metric_key=key, value=val) for key, val in sorted(packet.metrics.items())
         ]
-        recommended = (
-            VerdictCode.ARCHIVALLY_UNRESOLVABLE if unresolvable else VerdictCode.DETERMINISTIC_ONLY
-        )
+        if missing_modalities:
+            recommended = VerdictCode.NEEDS_MORE_DATA
+            summary = (
+                "Deterministic Plane B fail-closed: incomplete required veto modalities "
+                f"({', '.join(missing_modalities)})."
+            )
+            citations = [
+                f"run:{packet.run_id}",
+                *[f"coverage:{entry}" for entry in missing_modalities],
+            ]
+        elif unresolvable:
+            recommended = VerdictCode.ARCHIVALLY_UNRESOLVABLE
+            summary = "Deterministic Plane B physics summary generated without LLM inference."
+            citations = [f"run:{packet.run_id}"]
+        else:
+            recommended = VerdictCode.DETERMINISTIC_ONLY
+            summary = "Deterministic Plane B physics summary generated without LLM inference."
+            citations = [f"run:{packet.run_id}"]
+
         return ForensicDossier(
             candidate_id=packet.candidate.candidate_id,
             attempt=attempt,
-            summary="Deterministic Plane B physics summary generated without LLM inference.",
+            summary=summary,
             hypotheses=["Deterministic evaluation complete."],
             claimed_numbers=claimed,
-            citations=[f"run:{packet.run_id}"],
+            citations=citations,
             recommended_verdict=recommended,
             analysis_script=None,
         )

@@ -15,7 +15,6 @@ import typer
 import yaml
 from rich.console import Console
 
-from astrav.cli.inspect import render_run_inspection
 from astrav.core.plugins import SURVEY_ENTRY_POINT_GROUP, load_plugins
 from astrav.core.schemas import (
     CandidateRecord,
@@ -25,7 +24,6 @@ from astrav.core.schemas import (
     TurnUsage,
 )
 from astrav.core.settings import VALID_PROFILES, AstraSettings, ProfileName
-from astrav.evals.harness import run_deterministic_eval
 from astrav.pipeline.harvest import DEFAULT_HARVEST_CONCURRENCY, harvest_batch
 from astrav.pipeline.orchestrator import CandidatePipeline
 from astrav.pipeline.runtime import build_runtime, build_survey_client, register_run_if_supported
@@ -363,6 +361,8 @@ def eval_cmd(
             "[yellow]Live calibration eval requires explicit API keys and manual run.[/yellow]"
         )
         raise typer.Exit(code=2)
+    from astrav.evals.harness import run_deterministic_eval
+
     summary = run_deterministic_eval(fixtures_dir=fixtures_dir, output_dir=output_dir)
     passed = bool(summary["gate_report"]["passed"])
     console.print(json.dumps(summary, allow_nan=False, indent=2))
@@ -384,6 +384,8 @@ def inspect_cmd(
     ] = False,
 ) -> None:
     """Zero-daemon Rich inspector over ``astrav.db`` and ``traces.jsonl``."""
+    from astrav.cli.inspect import render_run_inspection
+
     render_run_inspection(db_path, traces_path=traces_path, immutable=immutable, console=console)
 
 

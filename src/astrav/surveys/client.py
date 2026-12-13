@@ -19,7 +19,17 @@ from astrav.core.schemas import FetchStatus, SurveyPayload
 from astrav.surveys.http_archive import (
     HttpxArchiveClient,
     RetryableArchiveError,
+    has_fits_magic,
     parse_tabular_text,
+)
+
+OUT_OF_FOOTPRINT_HINTS: tuple[str, ...] = (
+    "not covered",
+    "outside",
+    "no mosaic",
+    "out of footprint",
+    "no data available",
+    "no image",
 )
 
 T = TypeVar("T")
@@ -434,6 +444,11 @@ class SurveyClient:
         self._write_cached_payload(cache_file, payload)
         return payload
 
+    @staticmethod
+    def _is_out_of_footprint_text(data: bytes) -> bool:
+        snippet = data[:4096].decode("utf-8", errors="ignore").lower()
+        return any(hint in snippet for hint in OUT_OF_FOOTPRINT_HINTS)
+
     async def fetch_cutout(
         self,
         survey_name: str,
@@ -445,6 +460,7 @@ class SurveyClient:
         params: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         timeout_s: float | None = None,
+        require_fits: bool = False,
     ) -> SurveyPayload:
         """Fetch a rate-limited binary cutout artifact into the bounded LRU cache."""
         query_sha = self._query_hash(
@@ -457,15 +473,25 @@ class SurveyClient:
         )
         blob_file = self._cache_path(query_sha, ".bin")
         if blob_file.exists():
-            self._touch(blob_file)
-            return SurveyPayload(
-                survey_name=survey_name,
-                candidate_id=candidate_id,
-                status=FetchStatus.OK,
-                row_count=1,
-                query_sha256=query_sha,
-                artifacts={artifact_name: str(blob_file)},
-            )
+            cached_valid = True
+            if require_fits:
+                try:
+                    with blob_file.open("rb") as handle:
+                        cached_valid = has_fits_magic(handle.read(64))
+                except OSError:
+                    cached_valid = False
+                if not cached_valid:
+                    blob_file.unlink(missing_ok=True)
+            if cached_valid:
+                self._touch(blob_file)
+                return SurveyPayload(
+                    survey_name=survey_name,
+                    candidate_id=candidate_id,
+                    status=FetchStatus.OK,
+                    row_count=1,
+                    query_sha256=query_sha,
+                    artifacts={artifact_name: str(blob_file)},
+                )
 
         eff_timeout = self.timeout_s if timeout_s is None else timeout_s
         cookies = self._host_cookies.get(host)
@@ -490,11 +516,20 @@ class SurveyClient:
         )
 
         artifacts: dict[str, str] = {}
+        warnings: list[str] = []
         if status == FetchStatus.OK and data:
-            blob_file.parent.mkdir(parents=True, exist_ok=True)
-            blob_file.write_bytes(data)
-            self.prune_cache()
-            artifacts[artifact_name] = str(blob_file)
+            if require_fits and not has_fits_magic(data):
+                if self._is_out_of_footprint_text(data):
+                    status = FetchStatus.EMPTY_VERIFIED
+                    warnings.append(f"{survey_name}:out_of_footprint_non_fits")
+                else:
+                    status = FetchStatus.CLIENT_ERROR
+                    warnings.append(f"{survey_name}:invalid_fits_magic")
+            else:
+                blob_file.parent.mkdir(parents=True, exist_ok=True)
+                blob_file.write_bytes(data)
+                self.prune_cache()
+                artifacts[artifact_name] = str(blob_file)
         elif status == FetchStatus.OK and not data:
             status = FetchStatus.EMPTY_VERIFIED
         return SurveyPayload(
@@ -504,6 +539,7 @@ class SurveyClient:
             row_count=1 if artifacts else 0,
             query_sha256=query_sha,
             artifacts=artifacts,
+            warnings=warnings,
         )
 
     async def fetch_json(

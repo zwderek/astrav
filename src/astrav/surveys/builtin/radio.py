@@ -17,6 +17,7 @@ from astropy.wcs import WCS
 from astrav.core.plugins import SurveyClientProtocol
 from astrav.core.schemas import CandidateRecord, FetchStatus, SurveyPayload
 from astrav.surveys.client import SurveyClient
+from astrav.surveys.http_archive import fits_has_finite_pixels, has_fits_magic
 from astrav.surveys.moc_router import MocSurveyRouter
 
 CADC_TAP_ENDPOINT = "https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/argus/sync"
@@ -36,6 +37,7 @@ class _RadioSurveyOutcome:
     warnings: list[str] = field(default_factory=list)
     truncated: bool = False
     timed_out: bool = False
+    client_error: bool = False
     succeeded: bool = False
     query_sha256: str = ""
 
@@ -322,13 +324,23 @@ class RadioCutoutSurveyPlugin:
         query_sha: str = "",
     ) -> _RadioSurveyOutcome:
         art_name = f"{cid}_{survey_name}.fits"
-        cut = await client.fetch_cutout(
-            f"{survey_name}_cutout",
-            host,
-            url,
-            candidate_id=cid,
-            artifact_name=art_name,
-        )
+        if isinstance(client, SurveyClient):
+            cut = await client.fetch_cutout(
+                f"{survey_name}_cutout",
+                host,
+                url,
+                candidate_id=cid,
+                artifact_name=art_name,
+                require_fits=True,
+            )
+        else:
+            cut = await client.fetch_cutout(
+                f"{survey_name}_cutout",
+                host,
+                url,
+                candidate_id=cid,
+                artifact_name=art_name,
+            )
         warns = [*(base_warnings or []), *cut.warnings]
         sha = query_sha or cut.query_sha256
         meta = dict(extra_meta or {})
@@ -340,14 +352,68 @@ class RadioCutoutSurveyPlugin:
                 timed_out=True,
                 query_sha256=sha,
             )
+        if cut.status == FetchStatus.CLIENT_ERROR:
+            return _RadioSurveyOutcome(
+                name=survey_name,
+                info={"status": str(cut.status), **meta},
+                warnings=warns,
+                client_error=True,
+                query_sha256=sha,
+            )
         if cut.status == FetchStatus.OK and art_name in cut.artifacts:
             path = cut.artifacts[art_name]
+            raw_head = b""
+            try:
+                with Path(path).open("rb") as handle:
+                    raw_head = handle.read(64)
+            except OSError:
+                raw_head = b""
+            if not has_fits_magic(raw_head):
+                Path(path).unlink(missing_ok=True)
+                warns.append(f"{survey_name}:invalid_fits_magic")
+                return _RadioSurveyOutcome(
+                    name=survey_name,
+                    info={
+                        "status": str(FetchStatus.CLIENT_ERROR),
+                        "snr_computed": False,
+                        "error": "invalid_fits_magic",
+                        **meta,
+                    },
+                    warnings=warns,
+                    client_error=True,
+                    query_sha256=sha,
+                )
+            if not fits_has_finite_pixels(path):
+                warns.append(f"{survey_name}:zero_finite_pixels")
+                return _RadioSurveyOutcome(
+                    name=survey_name,
+                    info={
+                        "status": str(FetchStatus.EMPTY_VERIFIED),
+                        "snr_computed": False,
+                        "error": "zero_finite_pixels",
+                        **meta,
+                    },
+                    warnings=warns,
+                    query_sha256=sha,
+                )
             metrics = measure_radio_cutout_snr(
                 path,
                 ra_deg=ra,
                 dec_deg=dec,
                 aperture_radius_arcsec=self.aperture_radius_arcsec,
             )
+            if not metrics.get("snr_computed") or metrics.get("error"):
+                err_code = str(metrics.get("error") or "snr_not_computed")
+                warns.append(f"{survey_name}:{err_code}")
+                metrics["status"] = str(FetchStatus.CLIENT_ERROR)
+                metrics.update(meta)
+                return _RadioSurveyOutcome(
+                    name=survey_name,
+                    info=metrics,
+                    warnings=warns,
+                    client_error=True,
+                    query_sha256=sha,
+                )
             metrics["status"] = str(FetchStatus.OK)
             metrics.update(meta)
             return _RadioSurveyOutcome(
@@ -397,6 +463,14 @@ class RadioCutoutSurveyPlugin:
                 info={"status": str(disc.status)},
                 warnings=warns,
                 timed_out=True,
+                query_sha256=disc.query_sha256,
+            )
+        if disc.status == FetchStatus.CLIENT_ERROR:
+            return _RadioSurveyOutcome(
+                name="vlass",
+                info={"status": str(disc.status)},
+                warnings=warns,
+                client_error=True,
                 query_sha256=disc.query_sha256,
             )
         if disc.status != FetchStatus.OK or not disc.records:
@@ -489,6 +563,14 @@ class RadioCutoutSurveyPlugin:
                 timed_out=True,
                 query_sha256=disc.query_sha256,
             )
+        if disc.status == FetchStatus.CLIENT_ERROR:
+            return _RadioSurveyOutcome(
+                name="racs",
+                info={"status": str(disc.status)},
+                warnings=warns,
+                client_error=True,
+                query_sha256=disc.query_sha256,
+            )
         if disc.status != FetchStatus.OK or not disc.records:
             return _RadioSurveyOutcome(
                 name="racs",
@@ -572,6 +654,7 @@ class RadioCutoutSurveyPlugin:
         query_sha = ""
         saw_truncated = False
         saw_timeout = False
+        saw_client_error = False
 
         if tasks:
             outcomes: list[_RadioSurveyOutcome] = await asyncio.gather(*tasks)
@@ -583,6 +666,8 @@ class RadioCutoutSurveyPlugin:
                     saw_truncated = True
                 if out.timed_out:
                     saw_timeout = True
+                if out.client_error:
+                    saw_client_error = True
                 if out.succeeded:
                     surveys_succeeded.append(out.name)
                     for art_k, art_v in out.artifacts.items():
@@ -615,6 +700,8 @@ class RadioCutoutSurveyPlugin:
             status = FetchStatus.OK
         elif saw_timeout:
             status = FetchStatus.TIMEOUT_UNVERIFIED
+        elif saw_client_error:
+            status = FetchStatus.CLIENT_ERROR
         else:
             status = FetchStatus.EMPTY_VERIFIED
 
