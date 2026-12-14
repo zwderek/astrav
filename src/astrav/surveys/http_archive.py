@@ -6,9 +6,12 @@ import asyncio
 import contextlib
 import gzip
 import json
+import logging
 import os
 import warnings
 import xml.etree.ElementTree as ET
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -20,16 +23,27 @@ from astropy.io.fits.verify import VerifyWarning
 
 from astrav.core.schemas import FetchStatus
 
+logger = logging.getLogger(__name__)
+
 FITS_MAGIC_PREFIX = b"SIMPLE  ="
 GZIP_MAGIC_PREFIX = b"\x1f\x8b"
+RETRYABLE_HTTP_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+MAX_RETRY_AFTER_S = 60.0
 
 
 class RetryableArchiveError(RuntimeError):
-    """Raised on transient HTTP 429/5xx archive errors with optional Retry-After delay."""
+    """Raised on transient transport or HTTP 408/429/5xx errors with optional Retry-After delay."""
 
-    def __init__(self, message: str, *, retry_after_s: float | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_s: float | None = None,
+        status_code: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.retry_after_s = retry_after_s
+        self.status_code = status_code
 
 
 def load_env_secret(key: str, *, env_path: str | Path = ".env") -> str | None:
@@ -51,12 +65,36 @@ def load_env_secret(key: str, *, env_path: str | Path = ".env") -> str | None:
     return None
 
 
-def _parse_retry_after(header_value: str | None) -> float | None:
+def _safe_url_for_log(url: str) -> str:
+    """Strip query parameters from a URL before logging."""
+    try:
+        return str(httpx.URL(url).copy_with(query=None))
+    except Exception:
+        return url.split("?", 1)[0]
+
+
+def _parse_retry_after(
+    header_value: str | None,
+    *,
+    max_delay_s: float = MAX_RETRY_AFTER_S,
+) -> float | None:
+    """Parse numeric or HTTP-date ``Retry-After`` header, capped at ``max_delay_s``."""
     if not header_value:
         return None
+    cleaned = header_value.strip()
+    if not cleaned:
+        return None
     try:
-        return max(0.0, float(header_value.strip()))
+        return min(max(0.0, float(cleaned)), max_delay_s)
     except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delta_s = (dt - datetime.now(UTC)).total_seconds()
+        return min(max(0.0, delta_s), max_delay_s)
+    except (TypeError, ValueError):
         return None
 
 
@@ -281,9 +319,14 @@ def fits_has_finite_pixels(source: bytes | str | Path) -> bool:
         return False
 
 
-def _http_error_status(status_code: int) -> FetchStatus:
-    """Map non-retryable HTTP 4xx (excluding 408/429) to CLIENT_ERROR and 5xx to TIMEOUT."""
+def _http_error_status(status_code: int, *, url: str | None = None) -> FetchStatus:
+    """Map non-retryable HTTP 4xx (excluding 408/429) to CLIENT_ERROR and log status."""
     if 400 <= status_code < 500 and status_code not in (408, 429):
+        logger.warning(
+            "Archive HTTP %d client error for %s",
+            status_code,
+            _safe_url_for_log(url) if url else "<unknown>",
+        )
         return FetchStatus.CLIENT_ERROR
     return FetchStatus.TIMEOUT_UNVERIFIED
 
@@ -292,9 +335,10 @@ def _classify_tap_response(
     resp: httpx.Response,
     *,
     maxrec: int,
+    url: str | None = None,
 ) -> tuple[FetchStatus, list[dict[str, Any]]]:
     if resp.status_code >= 400:
-        return _http_error_status(resp.status_code), []
+        return _http_error_status(resp.status_code, url=url or str(resp.url)), []
     return parse_tabular_text(
         resp.text,
         content_type=resp.headers.get("content-type", ""),
@@ -302,17 +346,63 @@ def _classify_tap_response(
     )
 
 
+def _format_cookie_header(cookies: dict[str, str]) -> str:
+    """Serialize a host-scoped cookie dict into a single RFC 6265 Cookie header."""
+    return "; ".join(f"{k}={v}" for k, v in cookies.items() if k)
+
+
+def _extract_response_cookies(resp: httpx.Response) -> dict[str, str]:
+    """Extract Set-Cookie pairs strictly from this response chain (never other hosts)."""
+    cookies: dict[str, str] = {}
+    for hop in (*resp.history, resp):
+        for k, v in hop.cookies.items():
+            cookies[k] = v
+    return cookies
+
+
 class HttpxArchiveClient:
-    """``httpx.AsyncClient`` implementation of ``astrav.core.ports.ArchiveClient``."""
+    """Pooled ``httpx.AsyncClient`` implementation of ``astrav.core.ports.ArchiveClient``."""
 
     def __init__(
         self,
         client: httpx.AsyncClient | None = None,
         *,
         user_agent: str = "astrav/0.1.0",
+        max_connections: int = 32,
+        max_keepalive_connections: int = 16,
+        keepalive_expiry_s: float = 60.0,
     ) -> None:
         self._client = client
+        self._owns_client = client is None
         self._user_agent = user_agent
+        self._limits = httpx.Limits(
+            max_connections=max_connections,
+            max_keepalive_connections=max_keepalive_connections,
+            keepalive_expiry=keepalive_expiry_s,
+        )
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                headers={"User-Agent": self._user_agent},
+                limits=self._limits,
+            )
+            self._owns_client = True
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the owned pooled ``httpx.AsyncClient`` transport if created internally."""
+        if self._owns_client and self._client is not None:
+            client = self._client
+            self._client = None
+            await client.aclose()
+
+    async def __aenter__(self) -> HttpxArchiveClient:
+        self._get_client()
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
 
     async def _request(
         self,
@@ -332,49 +422,54 @@ class HttpxArchiveClient:
         req_headers = {"User-Agent": self._user_agent}
         if headers:
             req_headers.update(headers)
+        if cookies:
+            cookie_val = _format_cookie_header(cookies)
+            if cookie_val:
+                existing = req_headers.get("Cookie")
+                req_headers["Cookie"] = f"{existing}; {cookie_val}" if existing else cookie_val
+        client = self._get_client()
         try:
-            if self._client is not None:
-                if cookies:
-                    self._client.cookies.update(cookies)
-                resp = await self._client.request(
-                    method,
-                    url,
-                    params=params,
-                    data=data,
-                    files=files,
-                    headers=req_headers,
-                    timeout=timeout_s,
-                    follow_redirects=follow_redirects,
-                )
-            else:
-                async with httpx.AsyncClient(
-                    headers=req_headers,
-                    cookies=cookies,
-                    timeout=timeout_s,
-                    follow_redirects=follow_redirects,
-                ) as client:
-                    resp = await client.request(
-                        method,
-                        url,
-                        params=params,
-                        data=data,
-                        files=files,
-                    )
-        except (httpx.TimeoutException, httpx.RequestError):
-            return None
+            resp = await client.request(
+                method,
+                url,
+                params=params,
+                data=data,
+                files=files,
+                headers=req_headers,
+                timeout=timeout_s,
+                follow_redirects=follow_redirects,
+            )
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            msg = f"Archive {type(exc).__name__} for {_safe_url_for_log(url)}"
+            raise RetryableArchiveError(msg) from exc
 
-        if resp.status_code == 408:
-            return None
-        if resp.status_code in (429, 502, 503, 504):
+        # Keep the shared pooled AsyncClient cookie jar free of cross-host session cookies.
+        if resp.cookies:
+            for hop in (*resp.history, resp):
+                hop_host = hop.url.host
+                for cookie_name in hop.cookies:
+                    with contextlib.suppress(Exception):
+                        client.cookies.delete(cookie_name, domain=hop_host)
+                    with contextlib.suppress(Exception):
+                        client.cookies.delete(cookie_name)
+
+        if resp.status_code in RETRYABLE_HTTP_STATUS_CODES:
             retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
-            msg = f"Archive HTTP {resp.status_code} for {url}"
-            raise RetryableArchiveError(msg, retry_after_s=retry_after)
+            msg = f"Archive HTTP {resp.status_code} for {_safe_url_for_log(url)}"
+            raise RetryableArchiveError(
+                msg,
+                retry_after_s=retry_after,
+                status_code=resp.status_code,
+            )
         if allow_404_empty and resp.status_code == 404:
             return resp
         if not follow_redirects and resp.status_code in (301, 302, 303, 307, 308):
             return resp
         if resp.status_code >= 400:
-            return resp if return_error_response else None
+            if return_error_response:
+                return resp
+            _http_error_status(resp.status_code, url=url)
+            return None
         return resp
 
     async def login_form(
@@ -395,12 +490,8 @@ class HttpxArchiveClient:
         if resp is None:
             return FetchStatus.TIMEOUT_UNVERIFIED, {}
         if resp.status_code >= 400:
-            return _http_error_status(resp.status_code), {}
-        cookies = dict(resp.cookies.items())
-        if self._client is not None:
-            for k, v in self._client.cookies.items():
-                cookies.setdefault(k, v)
-        return FetchStatus.OK, cookies
+            return _http_error_status(resp.status_code, url=url), {}
+        return FetchStatus.OK, _extract_response_cookies(resp)
 
     async def query_tap(
         self,
@@ -449,7 +540,7 @@ class HttpxArchiveClient:
             )
             if resp is None:
                 return FetchStatus.TIMEOUT_UNVERIFIED, []
-        return _classify_tap_response(resp, maxrec=maxrec)
+        return _classify_tap_response(resp, maxrec=maxrec, url=endpoint)
 
     async def query_gator(
         self,
@@ -495,7 +586,7 @@ class HttpxArchiveClient:
         )
         if resp is None:
             return FetchStatus.TIMEOUT_UNVERIFIED, []
-        return _classify_tap_response(resp, maxrec=maxrec)
+        return _classify_tap_response(resp, maxrec=maxrec, url=endpoint)
 
     async def query_tap_upload(
         self,
@@ -557,11 +648,11 @@ class HttpxArchiveClient:
         if submit_resp is None:
             return FetchStatus.TIMEOUT_UNVERIFIED, []
         if submit_resp.status_code >= 400:
-            return _http_error_status(submit_resp.status_code), []
+            return _http_error_status(submit_resp.status_code, url=endpoint), []
 
         location = submit_resp.headers.get("Location") or submit_resp.headers.get("location")
         if not location:
-            return _classify_tap_response(submit_resp, maxrec=maxrec)
+            return _classify_tap_response(submit_resp, maxrec=maxrec, url=endpoint)
 
         job_url = str(httpx.URL(endpoint).join(location)).rstrip("/")
         try:
@@ -630,7 +721,7 @@ class HttpxArchiveClient:
         if resp is None:
             return FetchStatus.TIMEOUT_UNVERIFIED, b""
         if resp.status_code >= 400:
-            return _http_error_status(resp.status_code), b""
+            return _http_error_status(resp.status_code, url=url), b""
         content = resp.content
         if not content:
             return FetchStatus.EMPTY_VERIFIED, b""
@@ -660,7 +751,7 @@ class HttpxArchiveClient:
         if resp.status_code == 204:
             return FetchStatus.EMPTY_VERIFIED, None
         if resp.status_code >= 400:
-            return _http_error_status(resp.status_code), None
+            return _http_error_status(resp.status_code, url=url), None
         text = resp.text.strip()
         if not text:
             return FetchStatus.EMPTY_VERIFIED, None

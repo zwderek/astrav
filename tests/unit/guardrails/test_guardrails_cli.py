@@ -280,3 +280,54 @@ def test_run_batch_consumes_astrometry_and_preserves_survey_statuses(
         "radio_cutout": "EMPTY_VERIFIED",
         "vetting": "TIMEOUT_UNVERIFIED",
     }
+
+
+def test_smoke_3star_preserves_exact_golden_metrics_sha256(batch_runs: tuple[Path, Path]) -> None:
+    out_a, _ = batch_runs
+    assert (
+        sha256_file(out_a / "metrics.json")
+        == "7295c3c09252f96f7d75906a0137607399bf624de87e1df53c2a377813df5811"
+    )
+
+
+def test_run_batch_consumes_optional_variability_json(smoke_dir: Path, tmp_path: Path) -> None:
+    moved = tmp_path / "inputs"
+    shutil.copytree(smoke_dir, moved)
+    (moved / "star_b" / "variability.json").write_text(
+        json.dumps(
+            {
+                "stetson_j_w1_w2": 0.91,
+                "w1_slope_mag_yr": -0.025,
+                "w2_slope_mag_yr": -0.021,
+                "baseline_years": 10.4,
+                "n_epochs_clean": 180,
+                "stetson_j_pct": 99.6,
+                "w1_slope_pct": 97.2,
+                "w2_slope_pct": 96.4,
+                "gaia_phot_variable_flag": "VARIABLE",
+                "gaia_vari_eclipsing_binary": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (moved / "star_c" / "variability.json").write_text("{bad json", encoding="utf-8")
+
+    out_dir = tmp_path / "out"
+    run_batch(moved / "batch.json", out_dir, contact_sheets=False)
+    pkt_b = EvidencePacket.model_validate_json(
+        (out_dir / "evidence_packets" / "star_b.json").read_bytes()
+    )
+    assert pkt_b.metrics["variability.stetson_j_w1_w2"] == pytest.approx(0.91)
+    assert pkt_b.metrics["variability.stetson_j_pct"] == pytest.approx(99.6)
+    assert pkt_b.metrics["variability.w1_slope_pct"] == pytest.approx(97.2)
+    assert pkt_b.metrics["variability.w2_slope_pct"] == pytest.approx(96.4)
+    assert pkt_b.metrics["variability.baseline_years"] == pytest.approx(10.4)
+    assert pkt_b.metrics["variability.n_epochs_clean"] == pytest.approx(180.0)
+    assert "variability:VAR_STETSON_J_P99" in pkt_b.flags
+    assert "variability:VAR_GAIA_YOUTH_ACTIVITY_CORRELATE" in pkt_b.flags
+    assert not any("slope_err" in k or "slope_sigma" in k for k in pkt_b.metrics)
+
+    pkt_c = EvidencePacket.model_validate_json(
+        (out_dir / "evidence_packets" / "star_c.json").read_bytes()
+    )
+    assert "variability:INVALID_VARIABILITY" in pkt_c.flags

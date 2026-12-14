@@ -18,6 +18,29 @@ from astrav.core.schemas import CandidateRecord, FetchStatus, SelectionManifest,
 GAIA_DR4_TAP_ENDPOINT = "https://gea.esac.esa.int/tap-server/tap/sync"
 DEFAULT_CONTROL_SEED = 20240318
 FEATURE_SCALES_FLOOR: tuple[float, float, float] = (0.15, 0.04, 2.0)
+ALLWISE_MAG_ERR_TO_SNR_CONST = 2.5 / math.log(10.0)
+DEFAULT_W1_W3_CLEAN_LOCUS: tuple[float, float] = (0.0, 0.05)
+
+_OPTIONAL_ALLWISE_FLOAT_COLS: tuple[str, ...] = (
+    "w1mpro",
+    "w1mpro_error",
+    "w2mpro",
+    "w2mpro_error",
+    "w3mpro",
+    "w3mpro_error",
+    "w4mpro",
+    "w4mpro_error",
+    "w3_snr",
+    "w1_minus_w3",
+    "w1_minus_w3_excess",
+)
+_OPTIONAL_ALLWISE_STR_COLS: tuple[str, ...] = (
+    "allwise_designation",
+    "cc_flags",
+    "ext_flag",
+    "var_flag",
+    "ph_qual",
+)
 
 
 def _finite_float(value: Any) -> float | None:
@@ -76,6 +99,69 @@ def load_target_rows(table_path: str | Path) -> list[dict[str, Any]]:
     raise ValueError(msg)
 
 
+def compute_w3_snr(w3mpro_error: Any) -> float | None:
+    """Convert AllWISE W3 magnitude uncertainty into photometric SNR (``2.5 / (ln(10) * err)``)."""
+    err = _finite_float(w3mpro_error)
+    if err is None or err <= 0.0:
+        return None
+    return ALLWISE_MAG_ERR_TO_SNR_CONST / err
+
+
+def fit_clean_w1_w3_locus(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    min_w3_snr: float = 3.0,
+) -> tuple[float, float]:
+    """Fit a robust linear clean FGK ``(W1 - W3) = intercept + slope * (BP - RP)`` locus."""
+    pts: list[tuple[float, float]] = []
+    for row in rows:
+        bprp = _finite_float(row.get("bp_rp"))
+        w1 = _finite_float(row.get("w1mpro"))
+        w3 = _finite_float(row.get("w3mpro"))
+        snr = _finite_float(row.get("w3_snr")) or compute_w3_snr(row.get("w3mpro_error"))
+        if bprp is None or w1 is None or w3 is None or snr is None or snr < min_w3_snr:
+            continue
+        color = w1 - w3
+        if -1.0 <= color <= 1.5:
+            pts.append((bprp, color))
+    if len(pts) < 10:
+        return DEFAULT_W1_W3_CLEAN_LOCUS
+
+    x = np.array([p[0] for p in pts], dtype=np.float64)
+    y = np.array([p[1] for p in pts], dtype=np.float64)
+    med = float(np.median(y))
+    mad = float(np.median(np.abs(y - med)))
+    sigma = max(0.05, 1.4826 * mad)
+    keep = np.abs(y - med) <= 3.0 * sigma
+    if int(np.sum(keep)) < 10:
+        return (med, 0.0)
+    xk = x[keep]
+    yk = y[keep]
+    if float(np.std(xk)) < 1e-4:
+        return (float(np.median(yk)), 0.0)
+    slope, intercept = np.polyfit(xk, yk, 1)
+    return (float(intercept), float(slope))
+
+
+def compute_w1_w3_excess(
+    row: Mapping[str, Any],
+    *,
+    clean_locus: tuple[float, float] = DEFAULT_W1_W3_CLEAN_LOCUS,
+) -> tuple[float | None, float | None, float | None]:
+    """Return ``(w3_snr, w1_minus_w3, w1_minus_w3_excess)`` relative to the clean FGK locus."""
+    w3_snr = _finite_float(row.get("w3_snr")) or compute_w3_snr(row.get("w3mpro_error"))
+    w1 = _finite_float(row.get("w1mpro"))
+    w3 = _finite_float(row.get("w3mpro"))
+    bprp = _finite_float(row.get("bp_rp"))
+    if w1 is None or w3 is None:
+        return w3_snr, None, None
+    w1_w3 = w1 - w3
+    if bprp is None:
+        return w3_snr, w1_w3, None
+    pred = clean_locus[0] + clean_locus[1] * bprp
+    return w3_snr, w1_w3, w1_w3 - pred
+
+
 def build_gaia_dr4_control_pool_adql(
     targets: Sequence[Mapping[str, Any]],
     *,
@@ -83,9 +169,11 @@ def build_gaia_dr4_control_pool_adql(
     g_pad: float = 0.25,
     bp_rp_pad: float = 0.08,
     abs_b_pad: float = 2.0,
+    dec_pad: float = 2.0,
     max_ruwe: float = 1.4,
     min_parallax_snr: float = 5.0,
     mg_bounds: tuple[float, float] = (3.0, 7.5),
+    random_index_range: tuple[int, int] = (0, 1500000),
     use_dr3_fallback: bool = False,
 ) -> str:
     """Build a deterministic Gaia DR4 (or dev-only DR3) ADQL query for clean FGK controls."""
@@ -101,6 +189,12 @@ def build_gaia_dr4_control_pool_adql(
     g_vals = [t[0] for t in triples]
     bprp_vals = [t[1] for t in triples]
     abs_b_vals = [t[2] for t in triples]
+    dec_vals = [
+        d
+        for row in targets
+        if (d := _finite_float(row.get("dec_deg") if "dec_deg" in row else row.get("dec")))
+        is not None
+    ]
 
     g_min = min(g_vals) - g_pad
     g_max = max(g_vals) + g_pad
@@ -108,6 +202,11 @@ def build_gaia_dr4_control_pool_adql(
     bprp_max = max(bprp_vals) + bp_rp_pad
     abs_b_min = max(0.0, min(abs_b_vals) - abs_b_pad)
     abs_b_max = min(90.0, max(abs_b_vals) + abs_b_pad)
+    dec_filter = ""
+    if dec_vals:
+        dec_min = max(-90.0, min(dec_vals) - dec_pad)
+        dec_max = min(90.0, max(dec_vals) + dec_pad)
+        dec_filter = f"AND g.dec BETWEEN {dec_min:.4f} AND {dec_max:.4f} "
 
     table = "gaiadr3.gaia_source" if use_dr3_fallback else "gaiadr4.gaia_source"
     extra_cols = (
@@ -119,6 +218,8 @@ def build_gaia_dr4_control_pool_adql(
         )
     )
     blended_filter = "" if use_dr3_fallback else "AND (g.blended = 0 OR g.blended IS NULL) "
+    plx_lo_const = 10.0 + mg_bounds[0]
+    plx_hi_const = 10.0 + mg_bounds[1]
     return (
         f"SELECT TOP {pool_limit} "
         "g.source_id, g.ra, g.dec, g.ref_epoch, g.pmra, g.pmdec, "
@@ -130,14 +231,111 @@ def build_gaia_dr4_control_pool_adql(
         f"WHERE g.phot_g_mean_mag BETWEEN {g_min:.4f} AND {g_max:.4f} "
         f"AND g.bp_rp BETWEEN {bprp_min:.4f} AND {bprp_max:.4f} "
         f"AND ABS(g.b) BETWEEN {abs_b_min:.4f} AND {abs_b_max:.4f} "
+        f"{dec_filter}"
         f"AND g.ruwe < {max_ruwe:.3f} "
         "AND g.ipd_frac_multi_peak = 0 "
         f"AND g.parallax_over_error >= {min_parallax_snr:.2f} "
         "AND g.parallax > 0.1 "
-        f"AND (g.phot_g_mean_mag + 5.0 * LOG10(g.parallax) - 10.0) "
-        f"BETWEEN {mg_bounds[0]:.2f} AND {mg_bounds[1]:.2f} "
+        f"AND g.parallax BETWEEN POWER(10.0, ({plx_lo_const:.2f} - g.phot_g_mean_mag) / 5.0) "
+        f"AND POWER(10.0, ({plx_hi_const:.2f} - g.phot_g_mean_mag) / 5.0) "
         f"{blended_filter}"
-        "AND g.random_index BETWEEN 0 AND 1500000"
+        f"AND g.random_index BETWEEN {random_index_range[0]} AND {random_index_range[1]}"
+    )
+
+
+def build_gaia_allwise_control_pool_adql(
+    targets: Sequence[Mapping[str, Any]],
+    *,
+    pool_limit: int = 3000,
+    g_pad: float = 0.25,
+    bp_rp_pad: float = 0.08,
+    abs_b_pad: float = 2.0,
+    dec_pad: float = 2.0,
+    max_ruwe: float = 1.4,
+    max_ipd: int = 0,
+    min_parallax_snr: float = 5.0,
+    mg_bounds: tuple[float, float] = (3.0, 7.5),
+    random_index_range: tuple[int, int] = (2000000, 8000000),
+    require_w3_excess: bool = False,
+    min_w3_snr: float = 5.0,
+    min_w1_minus_w3: float = 0.55,
+) -> str:
+    """Build an indexed Gaia+AllWISE ADQL pool query (clean random or W3 excess-enriched)."""
+    if pool_limit < 1:
+        msg = "pool_limit must be >= 1."
+        raise ValueError(msg)
+
+    triples = [t for row in targets if (t := _extract_feature_triple(row)) is not None]
+    if not triples:
+        msg = "Cannot build AllWISE control pool ADQL without valid (G, BP-RP, |b|) features."
+        raise ValueError(msg)
+
+    g_vals = [t[0] for t in triples]
+    bprp_vals = [t[1] for t in triples]
+    abs_b_vals = [t[2] for t in triples]
+    dec_vals = [
+        d
+        for row in targets
+        if (d := _finite_float(row.get("dec_deg") if "dec_deg" in row else row.get("dec")))
+        is not None
+    ]
+
+    g_min = min(g_vals) - g_pad
+    g_max = max(g_vals) + g_pad
+    bprp_min = min(bprp_vals) - bp_rp_pad
+    bprp_max = max(bprp_vals) + bp_rp_pad
+    abs_b_min = max(0.0, min(abs_b_vals) - abs_b_pad)
+    abs_b_max = min(90.0, max(abs_b_vals) + abs_b_pad)
+    dec_filter = ""
+    if dec_vals:
+        dec_min = max(-90.0, min(dec_vals) - dec_pad)
+        dec_max = min(90.0, max(dec_vals) + dec_pad)
+        dec_filter = f"AND g.dec BETWEEN {dec_min:.4f} AND {dec_max:.4f} "
+
+    plx_lo_const = 10.0 + mg_bounds[0]
+    plx_hi_const = 10.0 + mg_bounds[1]
+    ipd_filter = (
+        "AND g.ipd_frac_multi_peak = 0 "
+        if max_ipd <= 0
+        else f"AND g.ipd_frac_multi_peak <= {max_ipd} "
+    )
+    if require_w3_excess:
+        max_w3_err = ALLWISE_MAG_ERR_TO_SNR_CONST / max(1e-3, min_w3_snr)
+        wise_filter = (
+            "AND aw.w1mpro IS NOT NULL AND aw.w3mpro IS NOT NULL "
+            f"AND aw.w3mpro_error IS NOT NULL AND aw.w3mpro_error > 0.0 "
+            f"AND aw.w3mpro_error <= {max_w3_err:.5f} "
+            f"AND (aw.w1mpro - aw.w3mpro) >= {min_w1_minus_w3:.3f} "
+        )
+    else:
+        wise_filter = "AND aw.w1mpro IS NOT NULL AND aw.w2mpro IS NOT NULL "
+
+    return (
+        f"SELECT TOP {pool_limit} "
+        "g.source_id AS dr3_source_id, g.ra, g.dec, g.ref_epoch, g.pmra, g.pmdec, "
+        "g.parallax, g.parallax_error, g.parallax_over_error, "
+        "g.l, g.b, g.phot_g_mean_mag, g.bp_rp, "
+        "g.ruwe, g.ipd_frac_multi_peak, g.random_index, "
+        "g.phot_bp_rp_excess_factor, g.teff_gspphot AS teff, g.logg_gspphot AS logg, "
+        "aw.designation AS allwise_designation, "
+        "aw.w1mpro, aw.w1mpro_error, aw.w2mpro, aw.w2mpro_error, "
+        "aw.w3mpro, aw.w3mpro_error, aw.w4mpro, aw.w4mpro_error, "
+        "aw.cc_flags, aw.ext_flag, aw.var_flag, aw.ph_qual "
+        "FROM gaiadr3.gaia_source AS g "
+        "JOIN gaiadr3.allwise_best_neighbour AS xw ON xw.source_id = g.source_id "
+        "JOIN gaiadr1.allwise_original_valid AS aw ON aw.allwise_oid = xw.allwise_oid "
+        f"WHERE g.phot_g_mean_mag BETWEEN {g_min:.4f} AND {g_max:.4f} "
+        f"AND g.bp_rp BETWEEN {bprp_min:.4f} AND {bprp_max:.4f} "
+        f"AND ABS(g.b) BETWEEN {abs_b_min:.4f} AND {abs_b_max:.4f} "
+        f"{dec_filter}"
+        f"AND g.ruwe < {max_ruwe:.3f} "
+        f"{ipd_filter}"
+        f"AND g.parallax_over_error >= {min_parallax_snr:.2f} "
+        "AND g.parallax > 0.1 "
+        f"AND g.parallax BETWEEN POWER(10.0, ({plx_lo_const:.2f} - g.phot_g_mean_mag) / 5.0) "
+        f"AND POWER(10.0, ({plx_hi_const:.2f} - g.phot_g_mean_mag) / 5.0) "
+        f"{wise_filter}"
+        f"AND g.random_index BETWEEN {random_index_range[0]} AND {random_index_range[1]}"
     )
 
 
@@ -149,7 +347,10 @@ def match_controls(
     seed: int = DEFAULT_CONTROL_SEED,
     exclude_source_ids: set[int] | None = None,
     source_catalog: str = "gaia_dr4_control_200",
+    candidate_id_prefix: str = "CTRL",
     default_epoch_jyear: float = 2017.5,
+    max_ruwe: float = 1.4,
+    max_ipd_frac_multi_peak: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Deterministically match ``n_controls`` unique FGK stars in (G, BP-RP, |b|)."""
     if n_controls < 1:
@@ -164,23 +365,30 @@ def match_controls(
             continue
         cid = str(row.get("candidate_id") or f"TARGET_{idx + 1:03d}")
         valid_targets.append((cid, triple))
-        raw_sid = row.get("gaia_source_id") or row.get("source_id")
-        if raw_sid not in (None, ""):
-            excluded.add(int(raw_sid))
+        for id_key in ("gaia_source_id", "source_id", "dr3_source_id", "dr4_source_id"):
+            raw_sid = row.get(id_key)
+            if raw_sid not in (None, ""):
+                excluded.add(int(raw_sid))
 
     if not valid_targets:
         msg = "No valid target stars with finite (G, BP-RP, |b|) features."
         raise ValueError(msg)
 
+    has_allwise_cols = any(
+        any(k in raw for k in ("w1mpro", "w3mpro", "allwise_designation")) for raw in pool
+    )
+
     # Deduplicate and filter clean pool stars deterministically by source_id.
     clean_pool: list[tuple[int, dict[str, Any], tuple[float, float, float]]] = []
     seen_ids: set[int] = set()
     for raw in pool:
-        sid_raw = raw.get("source_id") or raw.get("gaia_source_id")
+        sid_raw = raw.get("source_id") or raw.get("gaia_source_id") or raw.get("dr3_source_id")
         if sid_raw in (None, ""):
             continue
         sid = int(sid_raw)
-        if sid in excluded or sid in seen_ids:
+        dr3_raw = raw.get("dr3_source_id")
+        dr3_sid = int(dr3_raw) if dr3_raw not in (None, "") else None
+        if sid in excluded or sid in seen_ids or (dr3_sid is not None and dr3_sid in excluded):
             continue
         triple = _extract_feature_triple(raw)
         ra = _finite_float(raw.get("ra") if "ra" in raw else raw.get("ra_deg"))
@@ -188,10 +396,10 @@ def match_controls(
         if triple is None or ra is None or dec is None:
             continue
         ruwe = _finite_float(raw.get("ruwe"))
-        if ruwe is not None and ruwe >= 1.4:
+        if ruwe is not None and ruwe >= max_ruwe:
             continue
         ipd = _finite_float(raw.get("ipd_frac_multi_peak"))
-        if ipd is not None and ipd > 0.0:
+        if ipd is not None and ipd > max_ipd_frac_multi_peak:
             continue
         seen_ids.add(sid)
         clean_pool.append((sid, dict(raw), triple))
@@ -241,39 +449,175 @@ def match_controls(
         b_val = _finite_float(row.get("b") if "b" in row else row.get("b_deg"))
         l_val = _finite_float(row.get("l") if "l" in row else row.get("l_deg"))
         epoch_val = _finite_float(row.get("ref_epoch") or row.get("epoch_jyear"))
-        matched.append(
-            {
-                "candidate_id": f"CTRL_{ctrl_idx:03d}",
-                "ra_deg": ra_val % 360.0,
-                "dec_deg": dec_val,
-                "source_catalog": source_catalog,
-                "gaia_source_id": sid,
-                "epoch_jyear": epoch_val if epoch_val is not None else default_epoch_jyear,
-                "pmra_mas_yr": _finite_float(row.get("pmra") or row.get("pmra_mas_yr")),
-                "pmdec_mas_yr": _finite_float(row.get("pmdec") or row.get("pmdec_mas_yr")),
-                "parallax_mas": _finite_float(row.get("parallax") or row.get("parallax_mas")),
-                "parallax_error_mas": _finite_float(
-                    row.get("parallax_error") or row.get("parallax_error_mas")
-                ),
-                "l_deg": l_val,
-                "b_deg": b_val if b_val is not None else p_feat[2],
-                "abs_b_deg": p_feat[2],
-                "phot_g_mean_mag": p_feat[0],
-                "bp_rp": p_feat[1],
-                "ruwe": _finite_float(row.get("ruwe")),
-                "ipd_frac_multi_peak": _finite_float(row.get("ipd_frac_multi_peak")),
-                "phot_bp_rp_excess_factor": _compute_bp_rp_excess(row),
-                "teff": _finite_float(row.get("teff") or row.get("teff_gspphot")),
-                "logg": _finite_float(row.get("logg") or row.get("logg_gspphot")),
-                "matched_target_id": target_id,
-                "match_distance": float(dists[best_pos]),
-                "delta_g": float(p_feat[0] - t_feat[0]),
-                "delta_bp_rp": float(p_feat[1] - t_feat[1]),
-                "delta_abs_b": float(p_feat[2] - t_feat[2]),
-            }
-        )
+        record: dict[str, Any] = {
+            "candidate_id": f"{candidate_id_prefix}_{ctrl_idx:03d}",
+            "ra_deg": ra_val % 360.0,
+            "dec_deg": dec_val,
+            "source_catalog": source_catalog,
+            "gaia_source_id": sid,
+            "epoch_jyear": epoch_val if epoch_val is not None else default_epoch_jyear,
+            "pmra_mas_yr": _finite_float(row.get("pmra") or row.get("pmra_mas_yr")),
+            "pmdec_mas_yr": _finite_float(row.get("pmdec") or row.get("pmdec_mas_yr")),
+            "parallax_mas": _finite_float(row.get("parallax") or row.get("parallax_mas")),
+            "parallax_error_mas": _finite_float(
+                row.get("parallax_error") or row.get("parallax_error_mas")
+            ),
+            "l_deg": l_val,
+            "b_deg": b_val if b_val is not None else p_feat[2],
+            "abs_b_deg": p_feat[2],
+            "phot_g_mean_mag": p_feat[0],
+            "bp_rp": p_feat[1],
+            "ruwe": _finite_float(row.get("ruwe")),
+            "ipd_frac_multi_peak": _finite_float(row.get("ipd_frac_multi_peak")),
+            "phot_bp_rp_excess_factor": _compute_bp_rp_excess(row),
+            "teff": _finite_float(row.get("teff") or row.get("teff_gspphot")),
+            "logg": _finite_float(row.get("logg") or row.get("logg_gspphot")),
+            "matched_target_id": target_id,
+            "match_distance": float(dists[best_pos]),
+            "delta_g": float(p_feat[0] - t_feat[0]),
+            "delta_bp_rp": float(p_feat[1] - t_feat[1]),
+            "delta_abs_b": float(p_feat[2] - t_feat[2]),
+        }
+        if has_allwise_cols:
+            for col in _OPTIONAL_ALLWISE_FLOAT_COLS:
+                record[col] = _finite_float(row.get(col))
+            for col in _OPTIONAL_ALLWISE_STR_COLS:
+                val = row.get(col)
+                record[col] = str(val).strip() if val not in (None, "") else None
+            if record["w3_snr"] is None:
+                record["w3_snr"] = compute_w3_snr(record.get("w3mpro_error"))
+            if record["w1_minus_w3"] is None:
+                w1v, w3v = record.get("w1mpro"), record.get("w3mpro")
+                if w1v is not None and w3v is not None:
+                    record["w1_minus_w3"] = float(w1v - w3v)
+        matched.append(record)
 
     return matched
+
+
+def assign_stratified_splits(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    calibrate_count: int | None = None,
+    seed: int = DEFAULT_CONTROL_SEED,
+) -> list[dict[str, Any]]:
+    """Deterministically assign stratified ``calibrate`` / ``validate`` splits."""
+    n_total = len(records)
+    target_cal = n_total // 2 if calibrate_count is None else calibrate_count
+    if target_cal < 0 or target_cal > n_total:
+        msg = f"calibrate_count ({target_cal}) must be between 0 and {n_total}."
+        raise ValueError(msg)
+
+    by_target: dict[str, list[int]] = {}
+    for idx, row in enumerate(records):
+        key = str(row.get("matched_target_id") or f"ROW_{idx:04d}")
+        by_target.setdefault(key, []).append(idx)
+
+    rng = np.random.default_rng(seed)
+    cal_indices: set[int] = set()
+    leftovers: list[int] = []
+
+    for key in sorted(by_target):
+        idxs = list(by_target[key])
+        rng.shuffle(idxs)
+        n_half = len(idxs) // 2
+        cal_indices.update(idxs[:n_half])
+        if len(idxs) % 2 == 1:
+            leftovers.append(idxs[-1])
+
+    rng.shuffle(leftovers)
+    for idx in leftovers:
+        if len(cal_indices) < target_cal:
+            cal_indices.add(idx)
+
+    # Adjust if non-50/50 calibrate_count was requested.
+    if len(cal_indices) < target_cal:
+        remaining = [i for i in range(n_total) if i not in cal_indices]
+        rng.shuffle(remaining)
+        for idx in remaining[: target_cal - len(cal_indices)]:
+            cal_indices.add(idx)
+    elif len(cal_indices) > target_cal:
+        chosen = sorted(cal_indices)
+        rng.shuffle(chosen)
+        for idx in chosen[: len(cal_indices) - target_cal]:
+            cal_indices.remove(idx)
+
+    out: list[dict[str, Any]] = []
+    for idx, row in enumerate(records):
+        rec = dict(row)
+        rec["split"] = "calibrate" if idx in cal_indices else "validate"
+        out.append(rec)
+    return out
+
+
+def match_controls_with_split(
+    targets: Sequence[Mapping[str, Any]],
+    pool: Sequence[Mapping[str, Any]],
+    *,
+    n_controls: int = 500,
+    calibrate_count: int = 250,
+    seed: int = DEFAULT_CONTROL_SEED,
+    exclude_source_ids: set[int] | None = None,
+    source_catalog: str = "gaia_dr4_control_500",
+    default_epoch_jyear: float = 2017.5,
+) -> list[dict[str, Any]]:
+    """Deterministically match ``n_controls`` clean FGK stars with stratified calibrate/validate."""
+    matched = match_controls(
+        targets,
+        pool,
+        n_controls=n_controls,
+        seed=seed,
+        exclude_source_ids=exclude_source_ids,
+        source_catalog=source_catalog,
+        candidate_id_prefix="CTRL",
+        default_epoch_jyear=default_epoch_jyear,
+        max_ruwe=1.4,
+        max_ipd_frac_multi_peak=0.0,
+    )
+    return assign_stratified_splits(matched, calibrate_count=calibrate_count, seed=seed)
+
+
+def match_excess_controls(
+    targets: Sequence[Mapping[str, Any]],
+    pool: Sequence[Mapping[str, Any]],
+    *,
+    n_controls: int = 150,
+    min_w3_snr: float = 5.0,
+    min_w1_w3_excess: float = 0.50,
+    clean_locus: tuple[float, float] = DEFAULT_W1_W3_CLEAN_LOCUS,
+    seed: int = DEFAULT_CONTROL_SEED + 1,
+    exclude_source_ids: set[int] | None = None,
+    source_catalog: str = "gaia_dr4_control_excess_150",
+    default_epoch_jyear: float = 2017.5,
+    max_ruwe: float = 1.4,
+    max_ipd_frac_multi_peak: float = 2.0,
+) -> list[dict[str, Any]]:
+    """Deterministically match excess-enriched FGK controls (W3 SNR >= 5, red W1-W3 excess)."""
+    enriched_pool: list[dict[str, Any]] = []
+    for raw in pool:
+        w3_snr, w1_w3, excess = compute_w1_w3_excess(raw, clean_locus=clean_locus)
+        if w3_snr is None or w3_snr < min_w3_snr:
+            continue
+        if w1_w3 is None or excess is None or excess < min_w1_w3_excess:
+            continue
+        rec = dict(raw)
+        rec["w3_snr"] = float(w3_snr)
+        rec["w1_minus_w3"] = float(w1_w3)
+        rec["w1_minus_w3_excess"] = float(excess)
+        enriched_pool.append(rec)
+
+    return match_controls(
+        targets,
+        enriched_pool,
+        n_controls=n_controls,
+        seed=seed,
+        exclude_source_ids=exclude_source_ids,
+        source_catalog=source_catalog,
+        candidate_id_prefix="CTRLX",
+        default_epoch_jyear=default_epoch_jyear,
+        max_ruwe=max_ruwe,
+        max_ipd_frac_multi_peak=max_ipd_frac_multi_peak,
+    )
 
 
 def evaluate_control_match_balance(
@@ -358,6 +702,9 @@ class GaiaDr4ControlSource:
             return
         path = Path(str(raw_path))
         df = pl.read_parquet(path)
+        split_filter = manifest.cuts.get("control_split")
+        if split_filter is not None and "split" in df.columns:
+            df = df.filter(pl.col("split") == str(split_filter))
         reserved = {
             "candidate_id",
             "ra_deg",

@@ -153,12 +153,22 @@ def test_runtime_import_graph_is_air_gapped(
 
 def test_plane_b_layout_contract_single_source() -> None:
     from astrav import guardrails
-    from astrav.guardrails import astrometry, blends, canonical, cli, cutouts, provenance, sed
+    from astrav.guardrails import (
+        astrometry,
+        blends,
+        canonical,
+        cli,
+        cutouts,
+        provenance,
+        sed,
+        variability,
+    )
 
     assert guardrails.BATCH_MANIFEST_FILE == "batch.json"
     assert guardrails.ASTROMETRY_FILE == astrometry.ASTROMETRY_FILE == "astrometry.json"
     assert guardrails.PHOTOMETRY_FILE == sed.PHOTOMETRY_FILE == "photometry.json"
     assert guardrails.BLEND_FILE == blends.BLEND_FILE == "blend.json"
+    assert guardrails.VARIABILITY_FILE == variability.VARIABILITY_FILE == "variability.json"
     assert guardrails.CUTOUT_SUFFIX == cutouts.CUTOUT_SUFFIX == ".fits.fz"
     assert guardrails.DEFAULT_CUTOUT_BANDS == ("wise_w1", "wise_w3", "wise_w4")
     assert guardrails.cutout_filename("wise_w4") == "wise_w4.fits.fz"

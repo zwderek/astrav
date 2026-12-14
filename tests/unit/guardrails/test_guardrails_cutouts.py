@@ -27,7 +27,10 @@ from astrav.guardrails.cutouts import (
     band_name,
     compute_cutout_metrics,
     detect_off_source_residuals,
+    detect_optical_secondary_peaks,
+    infer_pixel_scale_arcsec,
     load_cutout,
+    measure_residual_dipole,
     render_contact_sheet,
     run_cutout_metrics_tool,
 )
@@ -361,3 +364,75 @@ def test_flux_is_background_invariant(amplitude: float, background: float) -> No
     shifted = compute_cutout_metrics(gaussian_image(amplitude=amplitude, background=background))
     assert shifted.aperture_flux == pytest.approx(base.aperture_flux, rel=1e-6, abs=1e-6)
     assert shifted.background_median - base.background_median == pytest.approx(background, abs=1e-6)
+
+
+def test_measure_residual_dipole_bipolar_vs_one_sided_and_radius_cap() -> None:
+    # 64x64 stamp at 0.262"/px -> 6.0" = 22.9 px around center (31.5, 31.5).
+    noise = pattern_noise(side=64, seed=4)
+    bipolar = (
+        noise
+        + gaussian_image(33.5, 31.5, 120.0, background=0.0, side=64, sigma=1.4)
+        - gaussian_image(29.5, 31.5, 110.0, background=0.0, side=64, sigma=1.4)
+    )
+    dip = measure_residual_dipole(bipolar, radius_arcsec=6.0, pixel_scale_arcsec=0.262)
+    assert dip.is_bipolar_dipole is True
+    assert 0.7 <= dip.dipole_ratio <= 1.2
+    assert dip.peak_amplitude > 90.0
+    assert dip.peak_snr > 20.0
+
+    # Pure positive off-source companion inside 6" has small dipole_ratio (not bipolar).
+    one_sided = noise + gaussian_image(42.0, 31.5, 150.0, background=0.0, side=64, sigma=1.4)
+    mono = measure_residual_dipole(one_sided, radius_arcsec=6.0, pixel_scale_arcsec=0.262)
+    assert mono.is_bipolar_dipole is False
+    assert mono.dipole_ratio < 0.2
+    assert mono.pos_peak > 120.0
+
+    # Feature outside 6.0" (e.g. corner at (5, 5), ~37.5 px = 9.8") is excluded by the 6" cap.
+    far_only = noise + gaussian_image(5.0, 5.0, 400.0, background=0.0, side=64, sigma=1.4)
+    far_dip = measure_residual_dipole(far_only, radius_arcsec=6.0, pixel_scale_arcsec=0.262)
+    assert far_dip.peak_amplitude < 20.0
+
+
+def test_detect_optical_secondary_peaks_enforces_6arcsec_cap_and_5pct_ratio(tmp_path: Path) -> None:
+    # 96x96 stamp at 0.262"/px -> center (47.5, 47.5), 6.0" = 22.9 px.
+    base = gaussian_image(47.5, 47.5, 1000.0, background=100.0, side=96) + pattern_noise(
+        side=96, seed=7
+    )
+    # 1. Companion at 3.9" (15 px) with 10% flux ratio -> detected.
+    near_bright = base + gaussian_image(62.5, 47.5, 100.0, background=0.0, side=96)
+    res_ok = detect_optical_secondary_peaks(
+        near_bright, max_radius_arcsec=6.0, pixel_scale_arcsec=0.262, min_flux_ratio=0.05
+    )
+    assert res_ok.n_peaks == 1
+    assert res_ok.max_flux_ratio >= 0.08
+    assert res_ok.min_offset_arcsec is not None and res_ok.min_offset_arcsec <= 6.0
+
+    # 2. Faint companion at 3.9" with 2% flux ratio (< 5% cap) -> rejected.
+    near_faint = base + gaussian_image(62.5, 47.5, 20.0, background=0.0, side=96)
+    res_faint = detect_optical_secondary_peaks(
+        near_faint, max_radius_arcsec=6.0, pixel_scale_arcsec=0.262, min_flux_ratio=0.05
+    )
+    assert res_faint.n_peaks == 0
+
+    # 3. Bright companion at 9.2" (35 px > 22.9 px) -> rejected by 6.0" outer radius cap.
+    far_bright = base + gaussian_image(82.5, 47.5, 500.0, background=0.0, side=96)
+    res_far = detect_optical_secondary_peaks(
+        far_bright, max_radius_arcsec=6.0, pixel_scale_arcsec=0.262, min_flux_ratio=0.05
+    )
+    assert res_far.n_peaks == 0
+
+    # Pixel-scale inference reads WCS header or falls back to band defaults.
+    assert infer_pixel_scale_arcsec("euclid_vis") == pytest.approx(0.10)
+    assert infer_pixel_scale_arcsec("ls_dr10") == pytest.approx(0.262)
+    hdr = fits.Header({"CD1_1": -0.10 / 3600.0, "CD1_2": 0.0})
+    hdu = fits.CompImageHDU(data=np.zeros((16, 16), dtype=np.int32), header=hdr)
+    fits_path = tmp_path / "custom_opt.fits.fz"
+    fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(fits_path, overwrite=True)
+    assert infer_pixel_scale_arcsec("custom_opt", fits_path) == pytest.approx(0.10, rel=1e-6)
+    # FITS header scale takes precedence over scalar fallback_scale_arcsec.
+    assert infer_pixel_scale_arcsec(
+        "custom_opt", fits_path, fallback_scale_arcsec=0.50
+    ) == pytest.approx(0.10, rel=1e-6)
+    assert infer_pixel_scale_arcsec(
+        "custom_opt", None, fallback_scale_arcsec=0.50
+    ) == pytest.approx(0.50, rel=1e-6)

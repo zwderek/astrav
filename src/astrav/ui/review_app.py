@@ -8,21 +8,35 @@ from pathlib import Path
 import marimo
 
 from astrav.ui.data import (
+    DEFAULT_DECISION_LABELS,
+    HUMAN_DECISIONS_FILE,
+    HUMAN_DECISIONS_SUBDIR,
+    HumanDecisionRecord,
+    append_human_decision,
     build_readonly_sqlite_uri,
     find_contact_sheet_path,
     load_candidate_evidence_packet,
+    load_human_decisions,
     load_review_summary,
     open_immutable_sqlite,
+    resolve_decisions_log_path,
     summarize_falsification_packet,
 )
 
 __all__ = [
+    "DEFAULT_DECISION_LABELS",
+    "HUMAN_DECISIONS_FILE",
+    "HUMAN_DECISIONS_SUBDIR",
+    "HumanDecisionRecord",
     "app",
+    "append_human_decision",
     "build_readonly_sqlite_uri",
     "find_contact_sheet_path",
     "load_candidate_evidence_packet",
+    "load_human_decisions",
     "load_review_summary",
     "open_immutable_sqlite",
+    "resolve_decisions_log_path",
     "summarize_falsification_packet",
 ]
 
@@ -63,6 +77,7 @@ def _(selector, summary):
 - **3x2 contact sheets rendered:** `{len(summary["contact_sheets"])}`
 - **Exported Parquet tables:** `{len(summary["parquet_files"])}`
 - **Trace JSONL logs:** `{len(summary["jsonl_files"])}`
+- **Logged human decisions:** `{len(summary.get("human_decisions", []))}`
 """
     )
     table_view = (
@@ -122,6 +137,74 @@ def _(runs_root, selector):
                 )
             )
     marimo.vstack(items)
+
+
+@app.cell
+def _(selector):
+    decision_form = None
+    if selector is not None and selector.value is not None:
+        _, form_cid = selector.value
+        decision_form = (
+            marimo.md(
+                f"### Record Human Triage Decision for `{form_cid}`\n"
+                "- **Disposition label:** {label}\n"
+                "- **Elapsed review time (minutes):** {elapsed_minutes}\n"
+                "- **Scientific rationale:** {reason}"
+            )
+            .batch(
+                label=marimo.ui.dropdown(
+                    options=list(DEFAULT_DECISION_LABELS),
+                    value=DEFAULT_DECISION_LABELS[0],
+                    label="Disposition",
+                ),
+                elapsed_minutes=marimo.ui.number(
+                    start=0.0,
+                    stop=1440.0,
+                    step=0.5,
+                    value=1.0,
+                    label="Minutes",
+                ),
+                reason=marimo.ui.text_area(
+                    placeholder="Record archival vetting rationale...",
+                    label="Reason",
+                ),
+            )
+            .form(submit_button_label="Append Decision to JSONL")
+        )
+        marimo.vstack([decision_form])
+    return (decision_form,)
+
+
+@app.cell
+def _(decision_form, runs_root, selector):
+    status_views = []
+    if selector is not None and selector.value is not None:
+        _, active_cid = selector.value
+        if decision_form is not None and decision_form.value is not None:
+            submitted = decision_form.value
+            saved = append_human_decision(
+                candidate_id=active_cid,
+                label=str(submitted["label"]),
+                reason=str(submitted["reason"]),
+                elapsed_minutes=float(submitted["elapsed_minutes"]),
+                runs_dir=runs_root,
+            )
+            status_views.append(
+                marimo.md(
+                    f"Recorded decision `{saved.label}` for `{saved.candidate_id}` "
+                    f"at `{saved.recorded_utc}`."
+                )
+            )
+        prior = [
+            d.model_dump(mode="json")
+            for d in load_human_decisions(runs_root)
+            if d.candidate_id == active_cid
+        ]
+        if prior:
+            status_views.append(marimo.md(f"#### Prior Logged Decisions for `{active_cid}`"))
+            status_views.append(marimo.ui.table(prior, selection=None))
+    if status_views:
+        marimo.vstack(status_views)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -18,7 +21,7 @@ from astrav.surveys.builtin.gaia_dr4 import (
     normalize_gaia_dr4_obmt,
 )
 from astrav.surveys.client import SurveyClient
-from astrav.surveys.http_archive import HttpxArchiveClient
+from astrav.surveys.http_archive import HttpxArchiveClient, _parse_retry_after
 from astrav.surveys.moc_router import MocSurveyRouter, healpix_nested_index
 from astrav.surveys.tools import (
     BoundedCutoutInput,
@@ -134,6 +137,7 @@ async def test_gaia_dr4_obmt_nanosecond_guard_and_dr3_neighbourhood(tmp_path: Pa
         auto_authenticate=False,
         fetch_neighbors=False,
         fetch_nss=False,
+        fetch_variability=False,
     )
     adql = plugin.build_adql(cand)
     assert DR3_NEIGHBOURHOOD_TABLE in adql
@@ -386,3 +390,215 @@ def test_moc_survey_router_and_network_tool_bounds(tmp_path: Path) -> None:
         LiteratureAliasInput(candidate_id="c1", ra_deg=10.0, dec_deg=0.0, radius_arcsec=120.1)
     with pytest.raises(ValidationError):
         BoundedCutoutInput(candidate_id="c1", ra_deg=360.0, dec_deg=0.0, radius_arcsec=30.0)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_pooled_http_client_reuse_and_aclose_lifecycle(tmp_path: Path) -> None:
+    """Internal HttpxArchiveClient shares one pooled AsyncClient and closes it cleanly."""
+    endpoint = "https://example.org/tap/sync"
+    archive = HttpxArchiveClient()
+    assert archive._client is None
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(endpoint).mock(return_value=httpx.Response(200, json={"rows": [{"a": 1}]}))
+        async with SurveyClient(archive_client=archive, cache_dir=tmp_path / "cache") as client:
+            p1 = await client.query_tap(
+                "s", "example.org", endpoint, "SELECT 1", candidate_id="c1", maxrec=5
+            )
+            first_http = archive._client
+            assert first_http is not None
+            assert not first_http.is_closed
+
+            p2 = await client.query_tap(
+                "s", "example.org", endpoint, "SELECT 2", candidate_id="c2", maxrec=5
+            )
+            assert archive._client is first_http
+
+    assert p1.status == FetchStatus.OK
+    assert p2.status == FetchStatus.OK
+    assert first_http.is_closed
+    assert archive._client is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_transient_retries_backoff_retry_after_and_4xx_logging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Transient transport/408/429/5xx errors retry with backoff + Retry-After up to 60s."""
+    assert _parse_retry_after("120") == pytest.approx(60.0)
+    assert _parse_retry_after("7.5") == pytest.approx(7.5)
+    assert _parse_retry_after("invalid") is None
+
+    sleeps: list[float] = []
+
+    async def _fake_sleep(delay: float) -> None:
+        sleeps.append(float(delay))
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+
+    endpoint = "https://example.org/tap/sync"
+    with respx.mock(assert_all_called=True) as router:
+        route = router.post(endpoint).mock(
+            side_effect=[
+                httpx.ReadTimeout("timeout"),
+                httpx.ConnectError("reset"),
+                httpx.Response(408, text="Request Timeout"),
+                httpx.Response(429, headers={"Retry-After": "95"}, text="Too Many Requests"),
+                httpx.Response(500, text="Internal Server Error"),
+                httpx.Response(503, headers={"Retry-After": "4.5"}, text="Service Unavailable"),
+                httpx.Response(200, json={"rows": [{"ok": 1}]}),
+            ]
+        )
+        async with (
+            httpx.AsyncClient() as http,
+            SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache",
+                max_retries=6,
+                retry_base_delay_s=0.5,
+                retry_max_delay_s=60.0,
+            ) as client,
+        ):
+            payload = await client.query_tap(
+                "s", "example.org", endpoint, "SELECT 1", candidate_id="c1", maxrec=5
+            )
+
+    assert payload.status == FetchStatus.OK
+    assert route.call_count == 7
+    # Delays: attempt 1 -> 0.5, attempt 2 -> 1.0, attempt 3 -> 2.0,
+    # attempt 4 (Retry-After: 95 capped at 60.0) -> 60.0,
+    # attempt 5 (500) -> 8.0, attempt 6 (Retry-After: 4.5) -> 4.5.
+    assert sleeps == pytest.approx([0.5, 1.0, 2.0, 60.0, 8.0, 4.5])
+
+    # Non-retryable 404 logs HTTP status and maps to CLIENT_ERROR without retry.
+    err_url = "https://example.org/missing.fits"
+    caplog.set_level(logging.WARNING, logger="astrav.surveys.http_archive")
+    with respx.mock(assert_all_called=True) as router:
+        err_route = router.get(err_url).mock(return_value=httpx.Response(404, text="Not Found"))
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache2",
+                max_retries=3,
+            )
+            res = await client.fetch_cutout(
+                "cut", "example.org", err_url, candidate_id="c1", artifact_name="x.fits"
+            )
+    assert res.status == FetchStatus.CLIENT_ERROR
+    assert err_route.call_count == 1
+    assert any("404" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_o1_cache_byte_counter_avoids_rglob_until_exceeding_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cache byte counter seeds once per directory and only runs rglob prune above max bytes."""
+    cache_dir = tmp_path / "o1_cache"
+    cache_dir.mkdir()
+    seed_file = cache_dir / "seed.bin"
+    seed_file.write_bytes(b"a" * 50)
+
+    rglob_calls = 0
+    real_rglob = Path.rglob
+
+    def _counting_rglob(self: Path, pattern: str, **kwargs: Any) -> Any:
+        nonlocal rglob_calls
+        if self.resolve() == cache_dir.resolve():
+            rglob_calls += 1
+        return real_rglob(self, pattern, **kwargs)
+
+    monkeypatch.setattr(Path, "rglob", _counting_rglob)
+
+    url = "https://example.org/blob"
+    with respx.mock(assert_all_called=True) as router:
+        router.get(url).mock(
+            side_effect=[
+                httpx.Response(200, content=b"b" * 30),
+                httpx.Response(200, content=b"c" * 30),
+                httpx.Response(200, content=b"d" * 60),
+            ]
+        )
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=cache_dir,
+                cache_max_bytes=120,
+            )
+            # First write seeds once (rglob_calls == 1): 50 + 30 = 80 <= 120 (no prune).
+            await client.fetch_cutout(
+                "s", "example.org", url, candidate_id="c1", artifact_name="a1", params={"i": 1}
+            )
+            assert rglob_calls == 1
+            assert client.cache_total_bytes == 80
+
+            # Second write stays under limit: 80 + 30 = 110 <= 120 (ZERO extra rglob!).
+            await client.fetch_cutout(
+                "s", "example.org", url, candidate_id="c2", artifact_name="a2", params={"i": 2}
+            )
+            assert rglob_calls == 1
+            assert client.cache_total_bytes == 110
+
+            # Third write pushes total to 170 > 120 -> triggers single prune_cache() rglob.
+            await client.fetch_cutout(
+                "s", "example.org", url, candidate_id="c3", artifact_name="a3", params={"i": 3}
+            )
+            assert rglob_calls == 2
+            assert client.cache_total_bytes <= 120
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_pooled_http_client_does_not_leak_session_cookies_across_hosts(
+    tmp_path: Path,
+) -> None:
+    """Host-scoped session cookies are sent only to their owning host on the pooled client."""
+    gaia_login = "https://gea.esac.esa.int/tap-server/login"
+    gaia_tap = "https://gea.esac.esa.int/tap-server/tap/sync"
+    irsa_tap = "https://irsa.ipac.caltech.edu/TAP/sync"
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(gaia_login).mock(
+            return_value=httpx.Response(
+                200, headers={"Set-Cookie": "JSESSIONID=gaia_secret_cookie; Path=/"}
+            )
+        )
+        gaia_route = router.post(gaia_tap).mock(
+            return_value=httpx.Response(200, json={"rows": [{"source_id": 1}]})
+        )
+        irsa_route = router.post(irsa_tap).mock(
+            return_value=httpx.Response(200, json={"rows": [{"mjd": 60000.0}]})
+        )
+        async with SurveyClient(cache_dir=tmp_path / "cache") as client:
+            st = await client.authenticate_form(
+                "gea.esac.esa.int",
+                gaia_login,
+                username="u",
+                password="p",
+            )
+            assert st == FetchStatus.OK
+            p_gaia = await client.query_tap(
+                "gaia_dr4", "gea.esac.esa.int", gaia_tap, "SELECT 1", candidate_id="c1", maxrec=5
+            )
+            p_irsa = await client.query_tap(
+                "neowise",
+                "irsa.ipac.caltech.edu",
+                irsa_tap,
+                "SELECT 1",
+                candidate_id="c1",
+                maxrec=5,
+            )
+
+    assert p_gaia.status == FetchStatus.OK
+    assert p_irsa.status == FetchStatus.OK
+    gaia_cookie_hdr = gaia_route.calls[0].request.headers.get("cookie", "")
+    irsa_cookie_hdr = irsa_route.calls[0].request.headers.get("cookie", "")
+    assert "JSESSIONID=gaia_secret_cookie" in gaia_cookie_hdr
+    assert "gaia_secret_cookie" not in irsa_cookie_hdr
+    assert irsa_cookie_hdr == ""

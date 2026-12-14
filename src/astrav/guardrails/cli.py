@@ -44,6 +44,7 @@ from astrav.guardrails import (
     PACKETS_DIR,
     PHOTOMETRY_FILE,
     RESULT_FILE,
+    VARIABILITY_FILE,
 )
 from astrav.guardrails.ast_guard import check_source
 from astrav.guardrails.astrometry import (
@@ -68,6 +69,7 @@ from astrav.guardrails.registry import (
     FALSIFIER_PLUGINS,
     OFFLINE_GUARDRAIL_TOOLS,
 )
+from astrav.guardrails.variability import evaluate_variability, load_variability
 
 EXIT_OK = 0
 EXIT_REJECTED = 1
@@ -237,6 +239,23 @@ def _evaluate_astrometry(
     return metrics, flags
 
 
+def _evaluate_variability(cand_dir: Path) -> tuple[dict[str, float], list[str]]:
+    """Consume optional ``variability.json`` for NEOWISE Stetson J and empirical slope ranks."""
+    if not (cand_dir / VARIABILITY_FILE).is_file():
+        return {}, []
+    try:
+        payload = load_variability(cand_dir)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, ValidationError):
+        return {}, ["variability:INVALID_VARIABILITY"]
+    if payload is None:
+        return {}, []
+
+    result = evaluate_variability(payload)
+    metrics = {f"variability.{k}": v for k, v in result.metrics.items()}
+    flags = [f"variability:{flag}" for flag in result.flags]
+    return metrics, flags
+
+
 def _evaluate_candidate(
     request: SandboxBatchRequest,
     candidate: CandidateRecord,
@@ -252,6 +271,9 @@ def _evaluate_candidate(
     astro_metrics, astro_flags = _evaluate_astrometry(candidate, cand_dir)
     flat.update(astro_metrics)
     flags.update(astro_flags)
+    var_metrics, var_flags = _evaluate_variability(cand_dir)
+    flat.update(var_metrics)
+    flags.update(var_flags)
     manifest_sha, uris = _artifact_manifest(cand_dir)
     statuses = _resolve_survey_statuses(candidate, cand_dir)
     metrics = canonical_metrics(flat)

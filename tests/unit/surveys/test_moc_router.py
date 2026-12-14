@@ -10,9 +10,12 @@ from astropy.coordinates import SkyCoord
 
 from astrav.surveys.moc_router import (
     EUCLID_DR1_MOC_FILENAME,
+    LOTSS_DR2_MOC_FILENAME,
     MocSurveyRouter,
+    ensure_lotss_dr2_moc,
     icrs_to_galactic,
     load_euclid_dr1_moc,
+    load_lotss_dr2_moc,
 )
 
 EXPECTED_SURVEYS = [
@@ -80,3 +83,28 @@ def test_default_11_surveys_and_exact_boundaries(tmp_path: Path) -> None:
     l_deg, b_deg = icrs_to_galactic(float(west_gal.ra.deg), float(west_gal.dec.deg))
     assert l_deg == pytest.approx(270.0, abs=1e-4)
     assert b_deg == pytest.approx(30.0, abs=1e-4)
+
+
+@pytest.mark.unit
+def test_lotss_dr2_moc_routing_and_offline_fallback(tmp_path: Path) -> None:
+    """Cached LoTSS DR2 MOC skips out-of-footprint dec > 0 targets; offline ensure returns None."""
+    # Offline / unreachable URL returns None cleanly without raising.
+    assert (
+        ensure_lotss_dr2_moc(tmp_path, url="http://127.0.0.1:1/unreachable.fits", timeout_s=0.2)
+        is None
+    )
+    assert load_lotss_dr2_moc(tmp_path) is None
+
+    # Save a synthetic LoTSS DR2 MOC covering only a 2-deg cone around (210.0, 50.0).
+    lotss_cone = MocSurveyRouter.cone_moc(210.0, 50.0, 2.0, max_depth=8)
+    lotss_path = tmp_path / LOTSS_DR2_MOC_FILENAME
+    lotss_cone.save(str(lotss_path), format="fits", overwrite=True)
+
+    assert load_lotss_dr2_moc(tmp_path) is not None
+    assert ensure_lotss_dr2_moc(tmp_path) == lotss_path
+
+    router = MocSurveyRouter.with_default_surveys(moc_dir=tmp_path)
+    assert router.covers("lotss", 210.0, 50.0) is True
+    # Northern dec > 0 target outside the LoTSS DR2 footprint must NOT be routed to LoTSS.
+    assert router.covers("lotss", 10.0, 25.0) is False
+    assert router.covers("lotss", 180.0, -10.0) is False

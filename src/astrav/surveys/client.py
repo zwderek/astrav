@@ -12,16 +12,20 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
 from typing import Any, TypeVar
 
-from tenacity import AsyncRetrying, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import AsyncRetrying, RetryCallState, retry_if_exception_type, stop_after_attempt
 
 from astrav.core.ports import ArchiveClient, RateLimitLease
 from astrav.core.schemas import FetchStatus, SurveyPayload
 from astrav.surveys.http_archive import (
+    MAX_RETRY_AFTER_S,
     HttpxArchiveClient,
     RetryableArchiveError,
     has_fits_magic,
     parse_tabular_text,
 )
+
+# Process-wide O(1) cache byte counter keyed by resolved cache directory path.
+_CACHE_BYTES_BY_DIR: dict[Path, int] = {}
 
 OUT_OF_FOOTPRINT_HINTS: tuple[str, ...] = (
     "not covered",
@@ -53,6 +57,8 @@ class SurveyClient:
         timeout_s: float = 60.0,
         max_retries: int = 3,
         max_concurrent_jobs_per_host: int = 3,
+        retry_base_delay_s: float = 0.5,
+        retry_max_delay_s: float = MAX_RETRY_AFTER_S,
     ) -> None:
         self.archive_client: ArchiveClient = archive_client or HttpxArchiveClient()
         self.rate_limit_lease: RateLimitLease | None = rate_limit_lease
@@ -61,8 +67,64 @@ class SurveyClient:
         self.timeout_s = timeout_s
         self.max_retries = max_retries
         self.max_concurrent_jobs_per_host = max(1, max_concurrent_jobs_per_host)
+        self.retry_base_delay_s = max(0.0, retry_base_delay_s)
+        self.retry_max_delay_s = max(0.0, min(retry_max_delay_s, MAX_RETRY_AFTER_S))
         self._host_cookies: dict[str, dict[str, str]] = {}
         self._host_semaphores: dict[str, asyncio.Semaphore] = {}
+
+    async def aclose(self) -> None:
+        """Close the underlying pooled archive transport if supported."""
+        if isinstance(self.archive_client, HttpxArchiveClient):
+            await self.archive_client.aclose()
+        else:
+            closer = getattr(self.archive_client, "aclose", None)
+            if callable(closer):
+                res = closer()
+                if asyncio.iscoroutine(res):
+                    await res
+
+    async def __aenter__(self) -> SurveyClient:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
+
+    def _cache_dir_key(self) -> Path:
+        return self.cache_dir.resolve()
+
+    def _ensure_cache_bytes_seeded(self) -> int:
+        key = self._cache_dir_key()
+        total = _CACHE_BYTES_BY_DIR.get(key)
+        if total is None:
+            if self.cache_dir.exists():
+                total = sum(p.stat().st_size for p in self.cache_dir.rglob("*") if p.is_file())
+            else:
+                total = 0
+            _CACHE_BYTES_BY_DIR[key] = total
+        return total
+
+    @property
+    def cache_total_bytes(self) -> int:
+        """Return current tracked byte count for ``self.cache_dir``."""
+        return self._ensure_cache_bytes_seeded()
+
+    def _write_cache_bytes(self, path: Path, raw: bytes) -> None:
+        key = self._cache_dir_key()
+        total = self._ensure_cache_bytes_seeded()
+        old_size = path.stat().st_size if path.exists() else 0
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        new_total = max(0, total - old_size) + len(raw)
+        _CACHE_BYTES_BY_DIR[key] = new_total
+        if new_total > self.cache_max_bytes:
+            self.prune_cache()
+
+    def _unlink_cache_file(self, path: Path) -> None:
+        key = self._cache_dir_key()
+        old_size = path.stat().st_size if path.exists() else 0
+        path.unlink(missing_ok=True)
+        if key in _CACHE_BYTES_BY_DIR and old_size > 0:
+            _CACHE_BYTES_BY_DIR[key] = max(0, _CACHE_BYTES_BY_DIR[key] - old_size)
 
     @staticmethod
     def _query_hash(parts: dict[str, Any]) -> str:
@@ -98,19 +160,27 @@ class SurveyClient:
             return FetchStatus.OK
 
         eff_timeout = self.timeout_s if timeout_s is None else timeout_s
-        async with self._acquire_lease(host):
-            status, cookies = await self.archive_client.login_form(
+        archive = self.archive_client
+
+        async def _login_call() -> tuple[FetchStatus, dict[str, str]]:
+            return await archive.login_form(
                 login_url,
                 data={"username": username, "password": password},
                 timeout_s=eff_timeout,
             )
+
+        status, cookies = await self._run_with_retry(
+            host, _login_call, (FetchStatus.TIMEOUT_UNVERIFIED, {})
+        )
         if status == FetchStatus.OK:
             self._host_cookies[host] = cookies
         return status
 
     def prune_cache(self, max_bytes: int | None = None) -> int:
         """Evict oldest cached entries (LRU by mtime) until total size <= ``max_bytes``."""
+        key = self._cache_dir_key()
         if not self.cache_dir.exists():
+            _CACHE_BYTES_BY_DIR[key] = 0
             return 0
         limit = self.cache_max_bytes if max_bytes is None else max_bytes
         files = [p for p in self.cache_dir.rglob("*") if p.is_file()]
@@ -124,6 +194,7 @@ class SurveyClient:
             path.unlink(missing_ok=True)
             total -= size
             removed += 1
+        _CACHE_BYTES_BY_DIR[key] = max(0, total)
         return removed
 
     def _touch(self, path: Path) -> None:
@@ -134,6 +205,14 @@ class SurveyClient:
         if self.rate_limit_lease is not None:
             return self.rate_limit_lease.acquire(host, ttl_s=self.timeout_s)
         return _noop_lease(host)
+
+    def _retry_wait_seconds(self, retry_state: RetryCallState) -> float:
+        exc = retry_state.outcome.exception() if retry_state.outcome is not None else None
+        if isinstance(exc, RetryableArchiveError) and exc.retry_after_s is not None:
+            return min(max(0.0, exc.retry_after_s), self.retry_max_delay_s)
+        attempt_num = max(1, retry_state.attempt_number)
+        exp_delay = self.retry_base_delay_s * (2.0 ** (attempt_num - 1))
+        return min(exp_delay, self.retry_max_delay_s)
 
     async def _run_with_retry(
         self,
@@ -146,19 +225,14 @@ class SurveyClient:
         async with self._host_semaphore(host), self._acquire_lease(host):
             retrying = AsyncRetrying(
                 stop=stop_after_attempt(max(1, self.max_retries + 1)),
-                wait=wait_exponential(multiplier=0.05, min=0.05, max=2.0),
+                wait=self._retry_wait_seconds,
                 retry=retry_if_exception_type(RetryableArchiveError),
                 reraise=True,
             )
             try:
                 async for attempt in retrying:
                     with attempt:
-                        try:
-                            result = await operation()
-                        except RetryableArchiveError as exc:
-                            if exc.retry_after_s:
-                                await asyncio.sleep(min(exc.retry_after_s, 2.0))
-                            raise
+                        result = await operation()
             except RetryableArchiveError:
                 return default
         return result
@@ -180,9 +254,7 @@ class SurveyClient:
 
     def _write_cached_payload(self, cache_file: Path, payload: SurveyPayload) -> None:
         if payload.status in (FetchStatus.OK, FetchStatus.EMPTY_VERIFIED):
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            cache_file.write_text(payload.to_strict_json(), encoding="utf-8")
-            self.prune_cache()
+            self._write_cache_bytes(cache_file, payload.to_strict_json().encode("utf-8"))
 
     async def query_tap(
         self,
@@ -475,7 +547,7 @@ class SurveyClient:
         if blob_file.exists():
             cached_valid = has_fits_magic(blob_file) if require_fits else True
             if not cached_valid:
-                blob_file.unlink(missing_ok=True)
+                self._unlink_cache_file(blob_file)
             if cached_valid:
                 self._touch(blob_file)
                 return SurveyPayload(
@@ -520,9 +592,7 @@ class SurveyClient:
                     status = FetchStatus.CLIENT_ERROR
                     warnings.append(f"{survey_name}:invalid_fits_magic")
             else:
-                blob_file.parent.mkdir(parents=True, exist_ok=True)
-                blob_file.write_bytes(data)
-                self.prune_cache()
+                self._write_cache_bytes(blob_file, data)
                 artifacts[artifact_name] = str(blob_file)
         elif status == FetchStatus.OK and not data:
             status = FetchStatus.EMPTY_VERIFIED
@@ -535,6 +605,57 @@ class SurveyClient:
             artifacts=artifacts,
             warnings=warnings,
         )
+
+    async def fetch_bytes_raw(
+        self,
+        host: str,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout_s: float | None = None,
+    ) -> tuple[FetchStatus, bytes]:
+        """Fetch raw bytes under per-host semaphore, lease, and retry without caching."""
+        eff_timeout = self.timeout_s if timeout_s is None else timeout_s
+        cookies = self._host_cookies.get(host)
+
+        async def _call() -> tuple[FetchStatus, bytes]:
+            if isinstance(self.archive_client, HttpxArchiveClient):
+                return await self.archive_client.fetch_bytes(
+                    url,
+                    params=params,
+                    headers=headers,
+                    cookies=cookies,
+                    timeout_s=eff_timeout,
+                )
+            return await self.archive_client.fetch_bytes(
+                url,
+                params=params,
+                timeout_s=eff_timeout,
+            )
+
+        return await self._run_with_retry(host, _call, (FetchStatus.TIMEOUT_UNVERIFIED, b""))
+
+    def lookup_cached_cutout(
+        self, key_parts: dict[str, Any], *, require_fits: bool = True
+    ) -> tuple[str, Path | None]:
+        """Look up a previously stored binary cutout in the LRU disk cache."""
+        query_sha = self._query_hash(key_parts)
+        blob_file = self._cache_path(query_sha, ".bin")
+        if blob_file.exists():
+            cached_valid = has_fits_magic(blob_file) if require_fits else True
+            if not cached_valid:
+                self._unlink_cache_file(blob_file)
+                return query_sha, None
+            self._touch(blob_file)
+            return query_sha, blob_file
+        return query_sha, None
+
+    def store_cached_cutout(self, query_sha: str, data: bytes) -> Path:
+        """Persist validated cutout bytes into the bounded O(1)-tracked LRU disk cache."""
+        blob_file = self._cache_path(query_sha, ".bin")
+        self._write_cache_bytes(blob_file, data)
+        return blob_file
 
     async def fetch_json(
         self,

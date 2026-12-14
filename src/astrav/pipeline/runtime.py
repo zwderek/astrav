@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,11 +41,46 @@ class PipelineRuntime:
     sandbox_runner: SandboxRunner
     cost_ledger: CostLedgerProtocol
 
-    def close(self) -> None:
-        """Close any stateful backend handles owned by this runtime."""
+    def _close_state_store(self) -> None:
         close_fn = getattr(self.state_store, "close", None)
         if callable(close_fn):
             close_fn()
+
+    async def aclose(self) -> None:
+        """Close pooled ``SurveyClient`` transport and stateful backend handles."""
+        try:
+            aclose_fn = getattr(self.survey_client, "aclose", None)
+            if callable(aclose_fn):
+                res = aclose_fn()
+                if asyncio.iscoroutine(res):
+                    await res
+        finally:
+            self._close_state_store()
+
+    def close(self) -> None:
+        """Close any stateful backend handles and idle ``SurveyClient`` transport."""
+        try:
+            aclose_fn = getattr(self.survey_client, "aclose", None)
+            if callable(aclose_fn):
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    with contextlib.suppress(RuntimeError):
+                        asyncio.run(self.survey_client.aclose())
+        finally:
+            self._close_state_store()
+
+    def __enter__(self) -> PipelineRuntime:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    async def __aenter__(self) -> PipelineRuntime:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
 
 
 def _build_artifact_store(settings: AstraSettings) -> ArtifactStore:
@@ -67,15 +104,31 @@ def _build_sandbox_runner(
             return ApptainerHpcSandboxRunner(sif_path or Path(settings.compute.sandbox_image))
 
 
+MAX_GAIA_CONCURRENT_SLOTS = 3
+DEFAULT_CONSERVATIVE_HOST_SLOTS = 4
+DEFAULT_CONSERVATIVE_HOST_RATE_PER_S = 4.0
+
+CONSERVATIVE_HOST_LIMITS: dict[str, tuple[int, float]] = {
+    "gea.esac.esa.int": (MAX_GAIA_CONCURRENT_SLOTS, 2.0),
+    "irsa.ipac.caltech.edu": (4, 4.0),
+    "ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca": (3, 2.5),
+    "casda.csiro.au": (3, 2.5),
+    "www.legacysurvey.org": (2, 1.5),
+    "alasky.cds.unistra.fr": (3, 3.0),
+    "simbad.cds.unistra.fr": (3, 3.0),
+    "simbad.harvard.edu": (3, 3.0),
+    "lofar-surveys.org": (2, 2.0),
+}
+
+
 def _build_local_rate_lease(settings: AstraSettings) -> InProcessRateLimitLease:
+    gaia_slots = min(max(1, settings.surveys.gaia_max_concurrent_jobs), MAX_GAIA_CONCURRENT_SLOTS)
+    host_limits = dict(CONSERVATIVE_HOST_LIMITS)
+    host_limits["gea.esac.esa.int"] = (gaia_slots, 2.0)
     return InProcessRateLimitLease(
-        host_limits={
-            "gea.esac.esa.int": (settings.surveys.gaia_max_concurrent_jobs, 3.0),
-            "irsa.ipac.caltech.edu": (12, 15.0),
-            "www.legacysurvey.org": (12, 15.0),
-        },
-        default_slots=32,
-        default_rate_per_s=30.0,
+        host_limits=host_limits,
+        default_slots=DEFAULT_CONSERVATIVE_HOST_SLOTS,
+        default_rate_per_s=DEFAULT_CONSERVATIVE_HOST_RATE_PER_S,
     )
 
 
@@ -92,7 +145,7 @@ def build_survey_client(
         cache_max_bytes=int(settings.storage.cache_max_gb * (1024**3)),
         timeout_s=settings.surveys.timeout_s,
         max_retries=settings.surveys.max_retries,
-        max_concurrent_jobs_per_host=32,
+        max_concurrent_jobs_per_host=DEFAULT_CONSERVATIVE_HOST_SLOTS,
     )
 
 

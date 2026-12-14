@@ -30,8 +30,10 @@ from astrav.guardrails.sed import (
 pytestmark = pytest.mark.unit
 
 
-def fit(photometry: list[dict[str, float | str]], **kwargs: float) -> FalsifierOutput:
-    return fit_sed_grid_bic(SedInput(candidate_id="c1", photometry=photometry, **kwargs))
+def fit(photometry: list[dict[str, float | str]], **kwargs: object) -> FalsifierOutput:
+    return fit_sed_grid_bic(
+        SedInput.model_validate({"candidate_id": "c1", "photometry": photometry, **kwargs})
+    )
 
 
 def test_pure_photosphere_has_no_significant_excess() -> None:
@@ -268,3 +270,120 @@ def test_photometry_point_accepts_ab_and_vega_magnitudes(tmp_path: Path) -> None
     assert out.passed is True
     assert "BEST_SED_MODEL_STAR_DISK" in out.flags
     assert "bic_star_disk" in out.metrics
+
+
+def test_calibrated_sed_floor_hot_disk_2bb_and_soft_mimic_gating(tmp_path: Path) -> None:
+    from astrav.guardrails.photometry import convert_magnitude_point, interpolate_pecaut_mamajek
+
+    # 1. 5% systematic floor widens chi2 on a slightly perturbed photosphere.
+    base_phot = synthetic_photometry(5800.0, rel_err=0.005)
+    perturbed = [
+        {**p, "flux_mjy": float(p["flux_mjy"]) * (1.03 if idx % 2 == 0 else 0.97)}
+        for idx, p in enumerate(base_phot)
+    ]
+    uncal = fit_sed_grid_bic(SedInput(candidate_id="p_uncal", photometry=perturbed))
+    cal = fit_sed_grid_bic(
+        SedInput(candidate_id="p_cal", photometry=perturbed, calibration_mode=True)
+    )
+    assert cal.metrics["chi2_photosphere"] < uncal.metrics["chi2_photosphere"]
+    # Pure photosphere without EXCESS_REQUIRED must never emit SOFT_SED_MIMIC_* flags.
+    assert "EXCESS_REQUIRED" not in cal.flags
+    assert "SOFT_SED_MIMIC_BINARY" not in cal.flags
+    assert "SOFT_SED_MIMIC_HOTDOG" not in cal.flags
+
+    # 2. Calibrated Star+Disk raises upper temperature bound to 1800 K (1400 K warm EDD passes).
+    hot_disk_pts = synthetic_photometry(5800.0, t_dust_k=1400.0, w4_dust_mjy=6.0, rel_err=0.02)
+    hot_cal = fit_sed_grid_bic(
+        SedInput(candidate_id="hot_edd", photometry=hot_disk_pts, calibration_mode=True)
+    )
+    assert hot_cal.passed is True
+    assert hot_cal.triggered_mimic is False
+    assert "EXCESS_REQUIRED" in hot_cal.flags
+    assert hot_cal.metrics["best_t_disk_opt_k"] > 1100.0
+    assert hot_cal.metrics["best_t_disk_opt_k"] <= 1800.0
+
+    # 3. Two-temperature disk (Star+2BB, k=6) beats single Star+Disk and avoids HotDOG veto.
+    star_only = synthetic_photometry(5800.0, ks_mjy=30.0, rel_err=0.02)
+    lams = np.array([float(p["wavelength_um"]) for p in star_only], dtype=np.float64)
+    cool_f = 8.0 * planck_shape(lams, 220.0) / float(planck_shape(22.194, 220.0))
+    warm_f = 12.0 * planck_shape(lams, 1100.0) / float(planck_shape(4.618, 1100.0))
+    two_bb_pts = [
+        {
+            **p,
+            "flux_mjy": float(p["flux_mjy"]) + float(cool_f[i] + warm_f[i]),
+            "flux_err_mjy": 0.015 * (float(p["flux_mjy"]) + float(cool_f[i] + warm_f[i])),
+        }
+        for i, p in enumerate(star_only)
+    ]
+    comp_2bb = compare_sed_models(
+        SedInput(candidate_id="two_bb", photometry=two_bb_pts, calibration_mode=True)
+    )
+    assert comp_2bb.star_2bb.n_params == 6
+    assert comp_2bb.star_2bb.chi2 < comp_2bb.star_disk.chi2
+    out_2bb = fit_sed_grid_bic(
+        SedInput(candidate_id="two_bb", photometry=two_bb_pts, calibration_mode=True)
+    )
+    assert out_2bb.passed is True
+    assert out_2bb.triggered_mimic is False
+    assert "SOFT_SED_MIMIC_HOTDOG" not in out_2bb.flags
+    assert "bic_star_2bb" in out_2bb.metrics
+
+    # 4. Binary SED mimic in calibrated mode emits SOFT_SED_MIMIC_BINARY, never hard veto.
+    bin_base = synthetic_photometry(6500.0, ks_mjy=30.0, rel_err=0.015)
+    comp_flux = 15.0 * planck_shape(lams, 2400.0) / float(planck_shape(2.159, 2400.0))
+    bin_pts = [
+        {
+            **p,
+            "flux_mjy": float(p["flux_mjy"]) + float(comp_flux[i]),
+            "flux_err_mjy": 0.01 * (float(p["flux_mjy"]) + float(comp_flux[i])),
+        }
+        for i, p in enumerate(bin_base)
+    ]
+    bin_cal = fit_sed_grid_bic(
+        SedInput(candidate_id="bin_cal", photometry=bin_pts, calibration_mode=True)
+    )
+    assert bin_cal.triggered_mimic is False
+    assert "SED_MIMIC_BINARY" not in bin_cal.flags
+    if "EXCESS_REQUIRED" in bin_cal.flags and bin_cal.metrics["soft_sed_mimic_binary"] == 1.0:
+        assert "SOFT_SED_MIMIC_BINARY" in bin_cal.flags
+
+    # 5. Canonical Gaia+2MASS+WISE bands use Pecaut-Mamajek bolometric L_IR / L_star.
+    ref = interpolate_pecaut_mamajek(0.82)
+    g_mag = 12.0
+    ks_mag = g_mag - ref.g_minus_ks
+    w1_mag = ks_mag - ref.ks_minus_w1
+    w2_mag = ks_mag - ref.ks_minus_w2
+    w3_mag = w1_mag - ref.w1_minus_w3
+    w4_mag = w1_mag - ref.w1_minus_w4
+
+    def _band_pt(
+        band: str, wav: float, mag: float, extra_mjy: float = 0.0
+    ) -> dict[str, float | str]:
+        c = convert_magnitude_point(band, wav, mag, 0.02, "Vega")
+        f = c.flux_mjy + extra_mjy
+        return {"band": band, "wavelength_um": wav, "flux_mjy": f, "flux_err_mjy": 0.03 * f}
+
+    dust_300 = 8.0 * planck_shape(np.array([3.368, 4.618, 12.082, 22.194]), 300.0)
+    dust_300 /= float(planck_shape(22.194, 300.0))
+    pm_pts = [
+        _band_pt("GAIA_BP", 0.511, 12.41),
+        _band_pt("GAIA_G", 0.622, g_mag),
+        _band_pt("GAIA_RP", 0.777, 11.59),
+        _band_pt("2MASS_KS", 2.159, ks_mag),
+        _band_pt("WISE_W1", 3.368, w1_mag, float(dust_300[0])),
+        _band_pt("WISE_W2", 4.618, w2_mag, float(dust_300[1])),
+        _band_pt("WISE_W3", 12.082, w3_mag, float(dust_300[2])),
+        _band_pt("WISE_W4", 22.194, w4_mag, float(dust_300[3])),
+    ]
+    cand = CandidateRecord(candidate_id="pm_edd", ra_deg=15.0, dec_deg=25.0)
+    (tmp_path / "photometry.json").write_text(
+        json.dumps({"calibration_mode": True, "photometry": pm_pts}),
+        encoding="utf-8",
+    )
+    pm_out = GridBicSedFalsifier().run(cand, tmp_path)
+    assert pm_out.passed is True
+    assert pm_out.triggered_mimic is False
+    assert pm_out.metrics["used_pecaut_mamajek_bolometric"] == 1.0
+    assert 200.0 <= pm_out.metrics["excess_only_t_dust_k"] <= 400.0
+    assert 1.0e-4 < pm_out.metrics["l_ir_over_l_star"] < 0.2
+    assert "COLOR_LOCUS_EXCESS" in pm_out.flags

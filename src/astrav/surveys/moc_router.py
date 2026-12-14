@@ -8,10 +8,13 @@ from typing import Any
 
 import astropy.units as u
 import cdshealpix
+import httpx
 from astropy.coordinates import Latitude, Longitude, SkyCoord
 from mocpy import MOC
 
 EUCLID_DR1_MOC_FILENAME = "euclid_dr1_foundation.moc.fits"
+LOTSS_DR2_MOC_FILENAME = "lotss_dr2.moc.fits"
+LOTSS_DR2_MOC_URL = "https://hips.astron.nl/ASTRON/P/lotss_dr2_high/Moc.fits"
 
 SkyMaskPredicate = Callable[[float, float, float, float], bool]
 
@@ -94,6 +97,49 @@ DEFAULT_ANALYTIC_MASKS: dict[str, SkyMaskPredicate] = {
     "5xmm_dr15": _all_sky_mask,
     "sdss5_dr20_valis": _all_sky_mask,
 }
+
+
+def load_lotss_dr2_moc(moc_dir: str | Path = "./data/mocs") -> MOC | None:
+    """Load cached official LOFAR LoTSS DR2 MOC from disk if available."""
+    base = Path(moc_dir)
+    for filename in (LOTSS_DR2_MOC_FILENAME, "lotss.moc.fits"):
+        candidate = base / filename
+        if candidate.exists():
+            try:
+                return MOC.from_fits(str(candidate))
+            except Exception:
+                return None
+    return None
+
+
+def ensure_lotss_dr2_moc(
+    moc_dir: str | Path = "./data/mocs",
+    *,
+    url: str = LOTSS_DR2_MOC_URL,
+    timeout_s: float = 30.0,
+) -> Path | None:
+    """Download and cache the official LoTSS DR2 MOC FITS file, returning None if offline."""
+    base = Path(moc_dir)
+    target = base / LOTSS_DR2_MOC_FILENAME
+    if target.exists():
+        try:
+            MOC.from_fits(str(target))
+            return target
+        except Exception:
+            target.unlink(missing_ok=True)
+    try:
+        with httpx.Client(timeout=timeout_s, follow_redirects=True) as client:
+            resp = client.get(url)
+        if resp.status_code != 200 or not resp.content.startswith(b"SIMPLE  ="):
+            return None
+        base.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(".fits.tmp")
+        tmp_path.write_bytes(resp.content)
+        MOC.from_fits(str(tmp_path))
+        tmp_path.replace(target)
+        return target
+    except Exception:
+        return None
 
 
 def load_euclid_dr1_moc(moc_dir: str | Path = "./data/mocs") -> MOC | None:
@@ -197,6 +243,11 @@ class MocSurveyRouter:
             self.register_footprint("euclid_dr1_foundation", MOC.new_empty(max_depth=13))
 
         for name, predicate in DEFAULT_ANALYTIC_MASKS.items():
+            if name == "lotss":
+                lotss_moc = load_lotss_dr2_moc(base)
+                if lotss_moc is not None:
+                    self.register_footprint("lotss", lotss_moc)
+                    continue
             moc_file = base / f"{name}.moc.fits"
             if moc_file.exists():
                 self.register_moc_file(name, moc_file)

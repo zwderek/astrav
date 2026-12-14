@@ -172,59 +172,93 @@ async def harvest_batch(
     router: MocSurveyRouter | None = None,
     max_concurrency: int = DEFAULT_HARVEST_CONCURRENCY,
     use_batch_plugins: bool = True,
+    close_client: bool = True,
 ) -> dict[str, list[SurveyPayload]]:
     """Concurrently harvest a batch of candidates with MOC sky routing and optional batch TAP."""
     if max_concurrency < 1:
         msg = f"max_concurrency must be >= 1, got {max_concurrency!r}"
         raise ValueError(msg)
 
-    candidate_list = list(candidates)
-    if not candidate_list:
-        return {}
+    try:
+        candidate_list = list(candidates)
+        if not candidate_list:
+            return {}
 
-    active_router = router if router is not None else MocSurveyRouter.with_default_surveys()
-    bound_plugins = [_bind_plugin_router(plugin, active_router) for plugin in plugins]
+        active_router = router if router is not None else MocSurveyRouter.with_default_surveys()
+        bound_plugins = [_bind_plugin_router(plugin, active_router) for plugin in plugins]
 
-    prefetched_by_cid: dict[str, dict[str, SurveyPayload]] = {
-        cand.candidate_id: {} for cand in candidate_list
-    }
-    if use_batch_plugins and len(candidate_list) > 1:
+        prefetched_by_cid: dict[str, dict[str, SurveyPayload]] = {
+            cand.candidate_id: {} for cand in candidate_list
+        }
+        sem = asyncio.Semaphore(max_concurrency)
         batch_tasks: list[tuple[str, Any]] = []
-        for plugin in bound_plugins:
-            batch_fn = getattr(plugin, "fetch_batch", None)
-            if not callable(batch_fn):
-                continue
-            covering_cands = [
-                cand
-                for cand in candidate_list
-                if plugin_covers_candidate(plugin, cand, active_router)
-            ]
-            if len(covering_cands) > 1:
-                batch_tasks.append((plugin.name, batch_fn(covering_cands, survey_client)))
+        batch_covered_by_cid: dict[str, set[str]] = {
+            cand.candidate_id: set() for cand in candidate_list
+        }
+        if use_batch_plugins and len(candidate_list) > 1:
+            for plugin in bound_plugins:
+                batch_fn = getattr(plugin, "fetch_batch", None)
+                if not callable(batch_fn):
+                    continue
+                covering_cands = [
+                    cand
+                    for cand in candidate_list
+                    if plugin_covers_candidate(plugin, cand, active_router)
+                ]
+                if len(covering_cands) > 1:
+                    batch_tasks.append((plugin.name, batch_fn(covering_cands, survey_client)))
+                    for cand in covering_cands:
+                        batch_covered_by_cid[cand.candidate_id].add(plugin.name)
+
         if batch_tasks:
-            batch_outputs = await asyncio.gather(*(coro for _, coro in batch_tasks))
-            for (plugin_name, _), mapping in zip(batch_tasks, batch_outputs, strict=True):
-                if isinstance(mapping, Mapping):
-                    for cid, payload in mapping.items():
-                        if cid in prefetched_by_cid and isinstance(payload, SurveyPayload):
-                            prefetched_by_cid[cid][plugin_name] = payload
 
-    sem = asyncio.Semaphore(max_concurrency)
+            async def _run_batch_tasks() -> None:
+                batch_outputs = await asyncio.gather(*(coro for _, coro in batch_tasks))
+                for (plugin_name, _), mapping in zip(batch_tasks, batch_outputs, strict=True):
+                    if isinstance(mapping, Mapping):
+                        for cid, payload in mapping.items():
+                            if cid in prefetched_by_cid and isinstance(payload, SurveyPayload):
+                                prefetched_by_cid[cid][plugin_name] = payload
 
-    async def _run_one(cand: CandidateRecord) -> tuple[str, list[SurveyPayload]]:
-        async with sem:
-            res = await harvest_candidate(
-                run_id=run_id,
-                candidate=cand,
-                plugins=bound_plugins,
-                survey_client=survey_client,
-                artifact_store=artifact_store,
-                state_store=state_store,
-                router=active_router,
-                prefetched=prefetched_by_cid.get(cand.candidate_id),
+            async def _prefetch_non_batch(cand: CandidateRecord) -> None:
+                covering = select_covering_plugins(cand, bound_plugins, active_router)
+                batched_names = batch_covered_by_cid[cand.candidate_id]
+                non_batch = [p for p in covering if p.name not in batched_names]
+                if not non_batch:
+                    return
+                async with sem:
+                    fetched = await asyncio.gather(
+                        *(p.fetch(cand, survey_client) for p in non_batch)
+                    )
+                for p, payload in zip(non_batch, fetched, strict=True):
+                    prefetched_by_cid[cand.candidate_id][p.name] = payload
+
+            await asyncio.gather(
+                _run_batch_tasks(),
+                *(_prefetch_non_batch(cand) for cand in candidate_list),
             )
-            return cand.candidate_id, res
 
-    pairs = await asyncio.gather(*(_run_one(cand) for cand in candidate_list))
-    pair_map = dict(pairs)
-    return {cand.candidate_id: pair_map[cand.candidate_id] for cand in candidate_list}
+        async def _run_one(cand: CandidateRecord) -> tuple[str, list[SurveyPayload]]:
+            async with sem:
+                res = await harvest_candidate(
+                    run_id=run_id,
+                    candidate=cand,
+                    plugins=bound_plugins,
+                    survey_client=survey_client,
+                    artifact_store=artifact_store,
+                    state_store=state_store,
+                    router=active_router,
+                    prefetched=prefetched_by_cid.get(cand.candidate_id),
+                )
+                return cand.candidate_id, res
+
+        pairs = await asyncio.gather(*(_run_one(cand) for cand in candidate_list))
+        pair_map = dict(pairs)
+        return {cand.candidate_id: pair_map[cand.candidate_id] for cand in candidate_list}
+    finally:
+        if close_client:
+            aclose_fn = getattr(survey_client, "aclose", None)
+            if callable(aclose_fn):
+                res = aclose_fn()
+                if asyncio.iscoroutine(res):
+                    await res

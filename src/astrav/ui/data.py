@@ -1,13 +1,132 @@
-"""Read-only SQLite, EvidencePacket, and 3x2 contact-sheet loaders for Tier-4 review UI."""
+"""Read-only SQLite/EvidencePacket loaders and append-only human-decision logger for Tier-4 UI."""
 
 from __future__ import annotations
 
 import json
+import math
+import os
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, ConfigDict, Field
+
 from astrav.guardrails import CONTACT_SHEETS_DIR, EVIDENCE_PACKET_FILE, PACKETS_DIR
+
+HUMAN_DECISIONS_SUBDIR = "human_decisions"
+HUMAN_DECISIONS_FILE = "decisions.jsonl"
+DEFAULT_DECISION_LABELS: tuple[str, ...] = (
+    "clean_edd",
+    "variable_edd",
+    "agn_galaxy_blend",
+    "stellar_binary",
+    "wise_artifact",
+    "needs_followup",
+    "uncertain",
+)
+
+
+class HumanDecisionRecord(BaseModel):
+    """Append-only human triage decision record for ``runs/human_decisions/decisions.jsonl``."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    candidate_id: str = Field(min_length=1, max_length=128)
+    label: str = Field(min_length=1, max_length=128)
+    reason: str = Field(default="", max_length=4096)
+    elapsed_minutes: float = Field(ge=0.0, le=10080.0)
+    recorded_utc: str = Field(min_length=1, max_length=64)
+
+
+def resolve_decisions_log_path(
+    runs_dir: str | Path = "./runs",
+    *,
+    decisions_path: str | Path | None = None,
+) -> Path:
+    """Resolve ``runs/human_decisions/decisions.jsonl`` (or ``/decisions`` bind-mount in Docker)."""
+    if decisions_path is not None:
+        return Path(decisions_path)
+    env_dir = os.getenv("ASTRAV_DECISIONS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir) / HUMAN_DECISIONS_FILE
+    base = Path(runs_dir)
+    default_target = base / HUMAN_DECISIONS_SUBDIR / HUMAN_DECISIONS_FILE
+    docker_decisions = Path("/decisions")
+    if (
+        base.resolve() == Path("/runs")
+        and not os.access(base, os.W_OK)
+        and docker_decisions.is_dir()
+        and os.access(docker_decisions, os.W_OK)
+    ):
+        return docker_decisions / HUMAN_DECISIONS_FILE
+    return default_target
+
+
+def append_human_decision(
+    *,
+    candidate_id: str,
+    label: str,
+    reason: str,
+    elapsed_minutes: float,
+    runs_dir: str | Path = "./runs",
+    decisions_path: str | Path | None = None,
+    recorded_utc: str | None = None,
+) -> HumanDecisionRecord:
+    """Append one validated ``HumanDecisionRecord`` JSONL line without mutating run artifacts."""
+    clean_cid = candidate_id.strip()
+    clean_label = label.strip()
+    clean_reason = reason.strip()
+    if not clean_cid:
+        msg = "candidate_id must be a non-empty string."
+        raise ValueError(msg)
+    if not clean_label:
+        msg = "label must be a non-empty string."
+        raise ValueError(msg)
+    if isinstance(elapsed_minutes, bool) or not math.isfinite(float(elapsed_minutes)):
+        msg = f"elapsed_minutes must be finite, got {elapsed_minutes!r}."
+        raise ValueError(msg)
+    ts = (
+        recorded_utc.strip()
+        if isinstance(recorded_utc, str) and recorded_utc.strip()
+        else datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    )
+    record = HumanDecisionRecord(
+        candidate_id=clean_cid,
+        label=clean_label,
+        reason=clean_reason,
+        elapsed_minutes=round(float(elapsed_minutes), 4),
+        recorded_utc=ts,
+    )
+    log_path = resolve_decisions_log_path(runs_dir, decisions_path=decisions_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(record.model_dump(mode="json"), allow_nan=False) + "\n"
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(line)
+        handle.flush()
+    return record
+
+
+def load_human_decisions(
+    runs_dir: str | Path = "./runs",
+    *,
+    decisions_path: str | Path | None = None,
+) -> list[HumanDecisionRecord]:
+    """Read logged human decisions from ``runs/human_decisions/decisions.jsonl`` (read-only)."""
+    log_path = resolve_decisions_log_path(runs_dir, decisions_path=decisions_path)
+    if not log_path.is_file():
+        fallback = Path(runs_dir) / HUMAN_DECISIONS_SUBDIR / HUMAN_DECISIONS_FILE
+        if not fallback.is_file():
+            return []
+        log_path = fallback
+    records: list[HumanDecisionRecord] = []
+    for raw_line in log_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        parsed = json.loads(stripped)
+        records.append(HumanDecisionRecord.model_validate(parsed))
+    return records
 
 
 def build_readonly_sqlite_uri(db_path: str | Path) -> str:
@@ -182,4 +301,5 @@ def load_review_summary(runs_dir: str | Path = "./runs") -> dict[str, Any]:
         "jsonl_files": jsonl_files,
         "contact_sheets": contact_sheets,
         "falsification_rows": falsification_rows,
+        "human_decisions": [d.model_dump(mode="json") for d in load_human_decisions(base)],
     }
