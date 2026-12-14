@@ -543,3 +543,90 @@ def test_calibrated_blend_falsifier_cutout_integration(tmp_path: Path) -> None:
     assert "SOFT_OPT_PEAK_IN_6AS" in out.flags
     assert "SOFT_RESID_DIPOLE_P95" in out.flags
     assert 0.7 <= out.metrics["residual_dipole_ratio"] <= 1.2
+
+
+def test_calibrated_eb_best_class_simbad_eb_query_euclid_neighbor_and_fits_pixscale(
+    tmp_path: Path,
+) -> None:
+    from astropy.io import fits
+
+    # 1. Gaia DR4 best_class="ECL" (with has_vari_eclipsing_binary=False) and SIMBAD "EB?".
+    ecl_out = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="ch24_26_like",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            gaia_vari_eclipsing_binary=False,
+            gaia_phot_variable_best_class="ECL",
+            gaia_phot_variable_score=0.999992,
+            simbad_otype="EB?",
+        )
+    )
+    assert ecl_out.passed is True
+    assert ecl_out.triggered_mimic is False
+    assert "SOFT_GAIA_EB_VARIABILITY" in ecl_out.flags
+    assert "SOFT_SIMBAD_ACTIVE_OTYPE" in ecl_out.flags
+    assert ecl_out.metrics["gaia_phot_variable_score"] == pytest.approx(0.999992)
+
+    # 2. Euclid VIS < 1.5" neighbor triggers hard veto EUCLID_NEIGHBOR_1P5ARCSEC.
+    euclid_hit = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="euclid_hit",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            euclid_mer_neighbor_within_1p5arcsec=True,
+        )
+    )
+    assert euclid_hit.passed is False
+    assert euclid_hit.triggered_mimic is True
+    assert euclid_hit.flags == ["EUCLID_NEIGHBOR_1P5ARCSEC"]
+    assert euclid_hit.metrics["euclid_mer_neighbor_within_1p5arcsec"] == 1.0
+
+    euclid_clean = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="euclid_clean",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            euclid_mer_neighbor_within_1p5arcsec=False,
+        )
+    )
+    assert euclid_clean.passed is True
+    assert euclid_clean.triggered_mimic is False
+    assert euclid_clean.flags == []
+    assert euclid_clean.metrics["euclid_mer_neighbor_within_1p5arcsec"] == 0.0
+
+    # 3. Per-cutout FITS PIXSCALE takes precedence over scalar optical_pixel_scale_arcsec.
+    cand = CandidateRecord(candidate_id="multiscale", ra_deg=10.0, dec_deg=20.0)
+    (tmp_path / "blend.json").write_text(
+        json.dumps(
+            {
+                "excess_flux_mjy": 5.0,
+                "calibrated_veto_mode": True,
+                # Scalar fallback is 0.262"/px; FITS PIXSCALE=0.10"/px must take precedence.
+                "optical_pixel_scale_arcsec": 0.262,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ix = np.arange(96)[None, :]
+    iy = np.arange(96)[:, None]
+    noise = (((7 * ix + 13 * iy) % 11) - 5).astype(np.float64)
+    # Companion at 35 px from center: at PIXSCALE=0.10"/px this is 3.5" (<= 6"), so MUST be found.
+    euclid_img = (
+        gaussian_image(47.5, 47.5, 1000.0, background=100.0, side=96)
+        + gaussian_image(82.5, 47.5, 150.0, background=0.0, side=96)
+        + noise
+    )
+    hdr = fits.Header({"PIXSCALE": 0.10})
+    comp = fits.CompImageHDU(
+        data=np.rint(euclid_img).astype(np.int32),
+        header=hdr,
+        compression_type="GZIP_1",
+    )
+    fits.HDUList([fits.PrimaryHDU(), comp]).writeto(tmp_path / "euclid_vis.fits.fz", overwrite=True)
+
+    multi_out = HotDogBlendFalsifier().run(cand, tmp_path)
+    assert multi_out.passed is True
+    assert "SOFT_OPT_PEAK_IN_6AS" in multi_out.flags
+    assert multi_out.metrics["optical_secondary_peaks_in_6as"] == 1.0
+    assert multi_out.metrics["optical_secondary_min_offset_arcsec"] == pytest.approx(3.5, abs=0.2)

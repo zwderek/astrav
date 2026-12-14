@@ -69,6 +69,8 @@ class VariabilityPayload(BaseModel):
     min_baseline_years: float = Field(default=1.0, ge=0.0)
 
     gaia_phot_variable_flag: str | None = Field(default=None, max_length=64)
+    gaia_phot_variable_best_class: str | None = Field(default=None, max_length=64)
+    gaia_phot_variable_score: float | None = Field(default=None, ge=0.0, le=1.0)
     gaia_vari_eclipsing_binary: bool | None = None
     gaia_vari_rotation_modulation: bool | None = None
     varwise_is_eb: bool | None = None
@@ -270,10 +272,10 @@ def evaluate_variability(payload: VariabilityPayload) -> VariabilityResult:
 
     is_stetson_p99 = False
     if sampling_ok:
-        if stetson_j_pct is not None:
-            is_stetson_p99 = stetson_j_pct >= 99.0
-        elif ref is not None and ref.stetson_j_p99 is not None and stetson_j is not None:
+        if ref is not None and ref.stetson_j_p99 is not None and stetson_j is not None:
             is_stetson_p99 = stetson_j >= ref.stetson_j_p99
+        elif stetson_j_pct is not None:
+            is_stetson_p99 = stetson_j_pct >= 99.0
         elif stetson_j is not None:
             is_stetson_p99 = stetson_j >= payload.stetson_j_p99_threshold
 
@@ -281,6 +283,7 @@ def evaluate_variability(payload: VariabilityPayload) -> VariabilityResult:
         payload.gaia_vari_eclipsing_binary is True
         or payload.varwise_is_eb is True
         or _is_eb_class(payload.varwise_class)
+        or _is_eb_class(payload.gaia_phot_variable_best_class)
     )
     gaia_var_norm = (
         payload.gaia_phot_variable_flag.strip().upper()
@@ -317,6 +320,8 @@ def evaluate_variability(payload: VariabilityPayload) -> VariabilityResult:
 
     if gaia_var_norm is not None:
         metrics["gaia_phot_variable"] = 1.0 if gaia_youth_activity else 0.0
+    if payload.gaia_phot_variable_score is not None:
+        metrics["gaia_phot_variable_score"] = float(payload.gaia_phot_variable_score)
     if payload.gaia_vari_rotation_modulation is not None:
         metrics["gaia_vari_rotation_modulation"] = (
             1.0 if payload.gaia_vari_rotation_modulation else 0.0

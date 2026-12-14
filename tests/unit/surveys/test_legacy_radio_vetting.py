@@ -713,3 +713,156 @@ async def test_radio_rejects_html_as_fits_and_fits_read_error_never_ok(tmp_path:
     assert p_nan.status == FetchStatus.EMPTY_VERIFIED
     assert p_nan.artifacts == {}
     assert p_nan.records[0]["surveys_succeeded"] == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_legacy_euclid_mer_ignores_same_star_duplicate_and_detects_real_neighbor(
+    tmp_path: Path,
+) -> None:
+    """Same-star NIR/VIS duplicate rows (< 0.25\") do not false-trigger neighbor; 0.85\" does."""
+    ra, dec = 30.557836, -47.635984
+    custom_router = MocSurveyRouter()
+    custom_router.register_mask("euclid_dr1_foundation", lambda *_a: True)
+    custom_router.register_mask("legacy_dr10", lambda *_a: False)
+    custom_router.register_mask("decaps2", lambda *_a: False)
+    custom_router.register_mask("panstarrs1", lambda *_a: False)
+    custom_router.register_mask("vhs_ukidss", lambda *_a: False)
+
+    plugin = LegacyDr10SurveyPlugin(router=custom_router, check_hst_jwst=False, size_px=16)
+    mosaic_url = "https://irsacloud.ipac.caltech.edu/ibe/data/euclid/dr1/MER/dup/VIS/EUC_MER_BGSUB-MOSAIC-VIS_DUP.fits"
+    mosaic_bytes = _make_wcs_fits_bytes(ra, dec, size=64, pixscale_arcsec=0.1)
+
+    # Case A: NIR-only row at 0.04" (vis_det=0) + star's VIS row at 0.32" (vis_det=1, <= 0.5")
+    # + same-star VIS duplicate at 0.40" (0.08" from primary, < 0.25") -> no false neighbor.
+    cand_dup = CandidateRecord(candidate_id="CTRLX_DUP", ra_deg=ra, dec_deg=dec)
+    mer_dup_rows = [
+        {"object_id": "nir_dup", "ra": ra, "dec": dec + 0.04 / 3600.0, "vis_det": 0},
+        {"object_id": "vis_pri", "ra": ra, "dec": dec + 0.32 / 3600.0, "vis_det": 1},
+        {"object_id": "vis_dup", "ra": ra, "dec": dec + 0.40 / 3600.0, "vis_det": 1},
+    ]
+    with respx.mock(assert_all_called=True) as router:
+        router.post(IRSA_TAP_ENDPOINT).mock(
+            return_value=httpx.Response(200, json={"rows": mer_dup_rows})
+        )
+        router.get(IRSA_SIA_ENDPOINT).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "rows": [
+                        {
+                            "obs_id": "DUP_VIS",
+                            "energy_bandpassname": "VIS",
+                            "dataproduct_subtype": "science",
+                            "access_url": mosaic_url,
+                        }
+                    ]
+                },
+            )
+        )
+        router.get(mosaic_url).mock(return_value=httpx.Response(200, content=mosaic_bytes))
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache_dup",
+            )
+            p_dup = await plugin.fetch(cand_dup, client)
+
+    rec_dup = p_dup.records[0]
+    assert rec_dup["euclid_vis_det"] is True
+    assert rec_dup["euclid_mer_neighbor_within_1p5arcsec"] is False
+
+    # Case B: Primary VIS star at 0.04" + genuine VIS neighbor at 0.85".
+    cand_nb = CandidateRecord(candidate_id="CTRLX_NB", ra_deg=ra + 0.01, dec_deg=dec)
+    mer_nb_rows = [
+        {
+            "object_id": "pri",
+            "ra": ra + 0.01,
+            "dec": dec + 0.04 / 3600.0,
+            "vis_det": 1,
+            "spurious_flag": 0,
+        },
+        {
+            "object_id": "nb",
+            "ra": ra + 0.01,
+            "dec": dec + 0.85 / 3600.0,
+            "vis_det": 1,
+            "spurious_flag": 0,
+        },
+    ]
+    with respx.mock(assert_all_called=True) as router:
+        router.post(IRSA_TAP_ENDPOINT).mock(
+            return_value=httpx.Response(200, json={"rows": mer_nb_rows})
+        )
+        router.get(IRSA_SIA_ENDPOINT).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "rows": [
+                        {
+                            "obs_id": "NB_VIS",
+                            "energy_bandpassname": "VIS",
+                            "dataproduct_subtype": "science",
+                            "access_url": mosaic_url,
+                        }
+                    ]
+                },
+            )
+        )
+        router.get(mosaic_url).mock(return_value=httpx.Response(200, content=mosaic_bytes))
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache_nb",
+            )
+            p_nb = await plugin.fetch(cand_nb, client)
+
+    rec_nb = p_nb.records[0]
+    assert rec_nb["euclid_vis_det"] is True
+    assert rec_nb["euclid_mer_neighbor_within_1p5arcsec"] is True
+
+    # Case C: Server honors header Range (truncated < full file) but ignores pixel Range
+    # and returns full HTTP 200 FITS bytes -> must slice [byte_start:byte_end+1], never headers.
+    large_mosaic = _make_wcs_fits_bytes(ra, dec, size=128, pixscale_arcsec=0.1)
+    call_idx = 0
+
+    def _range_ignored_on_second_call(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return httpx.Response(206, content=large_mosaic[:28800])
+        return httpx.Response(200, content=large_mosaic)
+
+    cand_full = CandidateRecord(candidate_id="CTRLX_FULL200", ra_deg=ra, dec_deg=dec)
+    full_url = "https://irsacloud.ipac.caltech.edu/ibe/data/euclid/dr1/MER/full200/VIS/EUC_MER_BGSUB-MOSAIC-VIS_FULL.fits"
+    with respx.mock(assert_all_called=True) as router:
+        router.post(IRSA_TAP_ENDPOINT).mock(return_value=httpx.Response(200, json={"rows": []}))
+        router.get(IRSA_SIA_ENDPOINT).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "rows": [
+                        {
+                            "obs_id": "FULL200_VIS",
+                            "energy_bandpassname": "VIS",
+                            "dataproduct_subtype": "science",
+                            "access_url": full_url,
+                        }
+                    ]
+                },
+            )
+        )
+        router.get(full_url).mock(side_effect=_range_ignored_on_second_call)
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache_full200",
+            )
+            p_full = await plugin.fetch(cand_full, client)
+
+    assert p_full.status == FetchStatus.OK
+    assert call_idx == 2
+    with fits.open(p_full.artifacts["euclid_fits"], memmap=False) as hdul:
+        stamp = np.asarray(hdul[0].data, dtype=np.float32)
+    assert stamp.shape == (16, 16)
+    assert np.allclose(stamp, 5.0)

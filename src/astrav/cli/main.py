@@ -178,7 +178,7 @@ def harvest(
         harvested = asyncio.run(_run_harvest())
         if harvested and enforce_health_gate:
             check_sub_source_health(
-                [payloads for payloads in harvested.values()],
+                [payload for payloads in harvested.values() for payload in payloads],
                 max_failure_rate=DEFAULT_MAX_SUB_SOURCE_FAILURE_RATE,
                 raise_on_failure=True,
             )

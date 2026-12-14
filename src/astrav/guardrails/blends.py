@@ -73,6 +73,7 @@ SIMBAD_ACTIVE_OTYPES: frozenset[str] = frozenset(
         "C*",
         "CV*",
         "EB*",
+        "EB?",
         "EM*",
         "ER*",
         "FL*",
@@ -97,6 +98,16 @@ SIMBAD_ACTIVE_OTYPES: frozenset[str] = frozenset(
         "Y*O",
     }
 )
+
+
+_EB_CLASS_TOKENS: frozenset[str] = frozenset({"EB", "EA", "EW", "ECL", "ECLIPSING_BINARY"})
+
+
+def _is_eb_class(label: str | None) -> bool:
+    if not label:
+        return False
+    norm = label.strip().upper().replace(" ", "_")
+    return norm in _EB_CLASS_TOKENS
 
 
 class ResidualDipoleGBin(BaseModel):
@@ -179,7 +190,10 @@ class BlendInput(BaseModel):
     gaia_nss_acceleration_astro: bool | None = None
     gaia_vari_rotation_modulation: bool | None = None
     gaia_vari_eclipsing_binary: bool | None = None
+    gaia_phot_variable_best_class: str | None = Field(default=None, max_length=64)
+    gaia_phot_variable_score: float | None = Field(default=None, ge=0.0, le=1.0)
     varwise_is_eb: bool | None = None
+    euclid_mer_neighbor_within_1p5arcsec: bool | None = None
     simbad_otype: str | None = Field(default=None, max_length=64)
     simbad_active_otype: bool | None = None
     sed_excess_required: bool | None = None
@@ -426,6 +440,8 @@ def _evaluate_calibrated_blend_prior(inp: BlendInput) -> FalsifierOutput:
         hard_flags.append("AUTO_MIMIC_WISE_ARTIFACT")
     if _triggers_gaia_neighbor_3arcsec(inp):
         hard_flags.append("GAIA_NEIGHBOR_3ARCSEC")
+    if inp.euclid_mer_neighbor_within_1p5arcsec is True:
+        hard_flags.append("EUCLID_NEIGHBOR_1P5ARCSEC")
     if _triggers_gaia_hard_binary(inp):
         hard_flags.append("GAIA_HARD_BINARY")
 
@@ -482,7 +498,11 @@ def _evaluate_calibrated_blend_prior(inp: BlendInput) -> FalsifierOutput:
     if simbad_active:
         soft_flags.append("SOFT_SIMBAD_ACTIVE_OTYPE")
 
-    if inp.gaia_vari_eclipsing_binary is True or inp.varwise_is_eb is True:
+    if (
+        inp.gaia_vari_eclipsing_binary is True
+        or inp.varwise_is_eb is True
+        or _is_eb_class(inp.gaia_phot_variable_best_class)
+    ):
         soft_flags.append("SOFT_GAIA_EB_VARIABILITY")
 
     optional_metrics: dict[str, float | int | None] = {
@@ -500,6 +520,7 @@ def _evaluate_calibrated_blend_prior(inp: BlendInput) -> FalsifierOutput:
         "gaia_g_mag": inp.gaia_g_mag,
         "gaia_ruwe": inp.gaia_ruwe,
         "gaia_ipd_frac_multi_peak": inp.gaia_ipd_frac_multi_peak,
+        "gaia_phot_variable_score": inp.gaia_phot_variable_score,
         "gaia_neighbor_3arcsec_flux_ratio": inp.gaia_neighbor_3arcsec_flux_ratio,
         "gaia_neighbor_10arcsec_flux_ratio": inp.gaia_neighbor_10arcsec_flux_ratio,
         "radio_peak_snr": inp.radio_peak_snr,
@@ -517,6 +538,7 @@ def _evaluate_calibrated_blend_prior(inp: BlendInput) -> FalsifierOutput:
         "gaia_vari_rotation_modulation": inp.gaia_vari_rotation_modulation,
         "gaia_vari_eclipsing_binary": inp.gaia_vari_eclipsing_binary,
         "varwise_is_eb": inp.varwise_is_eb,
+        "euclid_mer_neighbor_within_1p5arcsec": inp.euclid_mer_neighbor_within_1p5arcsec,
     }
     for key, bval in bool_metrics.items():
         if bval is not None:
@@ -681,12 +703,15 @@ class HotDogBlendFalsifier:
             opt_cutouts = [p for p in non_resid_cutouts if _is_optical_cutout_band(band_name(p))]
             if opt_cutouts and "optical_secondary_peaks_in_6as" not in raw:
                 scale_override = raw.get("optical_pixel_scale_arcsec")
+                scale_fallback = (
+                    float(scale_override)
+                    if isinstance(scale_override, int | float) and float(scale_override) > 0.0
+                    else None
+                )
                 opt_results = []
                 for p in opt_cutouts:
-                    scale = (
-                        float(scale_override)
-                        if isinstance(scale_override, int | float) and float(scale_override) > 0.0
-                        else infer_pixel_scale_arcsec(band_name(p), p)
+                    scale = infer_pixel_scale_arcsec(
+                        band_name(p), p, fallback_scale_arcsec=scale_fallback
                     )
                     opt_results.append(
                         detect_optical_secondary_peaks(
@@ -712,14 +737,17 @@ class HotDogBlendFalsifier:
 
             if resid_cutouts:
                 res_scale_override = raw.get("residual_pixel_scale_arcsec")
+                res_scale_fallback = (
+                    float(res_scale_override)
+                    if isinstance(res_scale_override, int | float)
+                    and float(res_scale_override) > 0.0
+                    else None
+                )
                 dipoles = []
                 res_results = []
                 for p in resid_cutouts:
-                    scale = (
-                        float(res_scale_override)
-                        if isinstance(res_scale_override, int | float)
-                        and float(res_scale_override) > 0.0
-                        else infer_pixel_scale_arcsec(band_name(p), p)
+                    scale = infer_pixel_scale_arcsec(
+                        band_name(p), p, fallback_scale_arcsec=res_scale_fallback
                     )
                     img = load_cutout(p)
                     dipoles.append(

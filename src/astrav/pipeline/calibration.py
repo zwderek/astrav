@@ -117,6 +117,14 @@ def _finite_float(val: Any) -> float | None:
     return num if math.isfinite(num) else None
 
 
+def _first_finite_float(*values: Any) -> float | None:
+    for val in values:
+        parsed = _finite_float(val)
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def _finite_int(val: Any) -> int | None:
     num = _finite_float(val)
     if num is None:
@@ -663,10 +671,11 @@ def extract_calibration_samples(
             else {}
         )
 
-        g_mag = _finite_float(gaia_rec.get("phot_g_mean_mag")) or _finite_float(
-            meta.get("phot_g_mean_mag")
+        g_mag = _first_finite_float(
+            gaia_rec.get("phot_g_mean_mag"),
+            meta.get("phot_g_mean_mag"),
         )
-        bp_rp = _finite_float(gaia_rec.get("bp_rp")) or _finite_float(meta.get("bp_rp"))
+        bp_rp = _first_finite_float(gaia_rec.get("bp_rp"), meta.get("bp_rp"))
 
         ks_mag: float | None = None
         for source in (allwise, neo_rec, gaia_rec, meta):
@@ -684,17 +693,17 @@ def extract_calibration_samples(
             else None
         )
 
-        w1_err = (
-            _finite_float(allwise.get("w1sigmpro"))
-            or _finite_float(neo_rec.get("w1sigmpro"))
-            or _finite_float(meta.get("w1sigmpro"))
-            or _finite_float(meta.get("w1mpro_error"))
+        w1_err = _first_finite_float(
+            allwise.get("w1sigmpro"),
+            neo_rec.get("w1sigmpro"),
+            meta.get("w1sigmpro"),
+            meta.get("w1mpro_error"),
         )
-        w1_raw = (
-            _finite_float(neo_rec.get("w1mpro"))
-            or _finite_float(allwise.get("w1mpro"))
-            or _finite_float(lc_stats.get("w1_weighted_mean_mag"))
-            or _finite_float(meta.get("w1mpro"))
+        w1_raw = _first_finite_float(
+            neo_rec.get("w1mpro"),
+            allwise.get("w1mpro"),
+            lc_stats.get("w1_weighted_mean_mag"),
+            meta.get("w1mpro"),
         )
         w1_mag = (
             w1_raw
@@ -702,17 +711,17 @@ def extract_calibration_samples(
             else None
         )
 
-        w2_err = (
-            _finite_float(allwise.get("w2sigmpro"))
-            or _finite_float(neo_rec.get("w2sigmpro"))
-            or _finite_float(meta.get("w2sigmpro"))
-            or _finite_float(meta.get("w2mpro_error"))
+        w2_err = _first_finite_float(
+            allwise.get("w2sigmpro"),
+            neo_rec.get("w2sigmpro"),
+            meta.get("w2sigmpro"),
+            meta.get("w2mpro_error"),
         )
-        w2_raw = (
-            _finite_float(neo_rec.get("w2mpro"))
-            or _finite_float(allwise.get("w2mpro"))
-            or _finite_float(lc_stats.get("w2_weighted_mean_mag"))
-            or _finite_float(meta.get("w2mpro"))
+        w2_raw = _first_finite_float(
+            neo_rec.get("w2mpro"),
+            allwise.get("w2mpro"),
+            lc_stats.get("w2_weighted_mean_mag"),
+            meta.get("w2mpro"),
         )
         w2_mag = (
             w2_raw
@@ -720,16 +729,16 @@ def extract_calibration_samples(
             else None
         )
 
-        w3_err = (
-            _finite_float(allwise.get("w3sigmpro"))
-            or _finite_float(neo_rec.get("w3sigmpro"))
-            or _finite_float(meta.get("w3sigmpro"))
-            or _finite_float(meta.get("w3mpro_error"))
+        w3_err = _first_finite_float(
+            allwise.get("w3sigmpro"),
+            neo_rec.get("w3sigmpro"),
+            meta.get("w3sigmpro"),
+            meta.get("w3mpro_error"),
         )
-        w3_raw = (
-            _finite_float(neo_rec.get("w3mpro"))
-            or _finite_float(allwise.get("w3mpro"))
-            or _finite_float(meta.get("w3mpro"))
+        w3_raw = _first_finite_float(
+            neo_rec.get("w3mpro"),
+            allwise.get("w3mpro"),
+            meta.get("w3mpro"),
         )
         w3_mag = w3_raw if (w3_raw is not None and _is_wise_detection(ph_qual, 2, w3_err)) else None
 

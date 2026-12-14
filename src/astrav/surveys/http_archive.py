@@ -346,6 +346,20 @@ def _classify_tap_response(
     )
 
 
+def _format_cookie_header(cookies: dict[str, str]) -> str:
+    """Serialize a host-scoped cookie dict into a single RFC 6265 Cookie header."""
+    return "; ".join(f"{k}={v}" for k, v in cookies.items() if k)
+
+
+def _extract_response_cookies(resp: httpx.Response) -> dict[str, str]:
+    """Extract Set-Cookie pairs strictly from this response chain (never other hosts)."""
+    cookies: dict[str, str] = {}
+    for hop in (*resp.history, resp):
+        for k, v in hop.cookies.items():
+            cookies[k] = v
+    return cookies
+
+
 class HttpxArchiveClient:
     """Pooled ``httpx.AsyncClient`` implementation of ``astrav.core.ports.ArchiveClient``."""
 
@@ -408,10 +422,13 @@ class HttpxArchiveClient:
         req_headers = {"User-Agent": self._user_agent}
         if headers:
             req_headers.update(headers)
+        if cookies:
+            cookie_val = _format_cookie_header(cookies)
+            if cookie_val:
+                existing = req_headers.get("Cookie")
+                req_headers["Cookie"] = f"{existing}; {cookie_val}" if existing else cookie_val
         client = self._get_client()
         try:
-            if cookies:
-                client.cookies.update(cookies)
             resp = await client.request(
                 method,
                 url,
@@ -425,6 +442,16 @@ class HttpxArchiveClient:
         except (httpx.TimeoutException, httpx.RequestError) as exc:
             msg = f"Archive {type(exc).__name__} for {_safe_url_for_log(url)}"
             raise RetryableArchiveError(msg) from exc
+
+        # Keep the shared pooled AsyncClient cookie jar free of cross-host session cookies.
+        if resp.cookies:
+            for hop in (*resp.history, resp):
+                hop_host = hop.url.host
+                for cookie_name in hop.cookies:
+                    with contextlib.suppress(Exception):
+                        client.cookies.delete(cookie_name, domain=hop_host)
+                    with contextlib.suppress(Exception):
+                        client.cookies.delete(cookie_name)
 
         if resp.status_code in RETRYABLE_HTTP_STATUS_CODES:
             retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
@@ -464,11 +491,7 @@ class HttpxArchiveClient:
             return FetchStatus.TIMEOUT_UNVERIFIED, {}
         if resp.status_code >= 400:
             return _http_error_status(resp.status_code, url=url), {}
-        cookies = dict(resp.cookies.items())
-        if self._client is not None:
-            for k, v in self._client.cookies.items():
-                cookies.setdefault(k, v)
-        return FetchStatus.OK, cookies
+        return FetchStatus.OK, _extract_response_cookies(resp)
 
     async def query_tap(
         self,

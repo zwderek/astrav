@@ -434,3 +434,111 @@ async def test_gaia_dr3_dev_fallback_and_neighbor_math(tmp_path: Path) -> None:
     )
     assert ratios["neighbor_count_10arcsec"] == 1
     assert ratios["neighbor_flux_ratio_10arcsec"] == pytest.approx(1.0)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_gaia_dr4_batch_propagates_aux_query_timeout_and_truncation(tmp_path: Path) -> None:
+    """Batch auxiliary timeouts and truncations propagate fail-closed instead of returning OK."""
+    cand = CandidateRecord(
+        candidate_id="CTRL_001",
+        ra_deg=11.0,
+        dec_deg=21.0,
+        source_catalog="gaia_dr4_control_500",
+        gaia_source_id=9001,
+    )
+    plugin = GaiaDr4SurveyPlugin(
+        maxrec=2,
+        auto_authenticate=False,
+        fetch_neighbors=False,
+        fetch_nss=True,
+        fetch_variability=True,
+    )
+
+    # Case 1: nss_acceleration_astro times out -> candidate status must be TIMEOUT_UNVERIFIED.
+    def _timeout_dispatch(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode("utf-8", errors="replace")
+        if "nss_acceleration_astro" in body:
+            raise httpx.ReadTimeout("accel timeout")
+        if any(
+            t in body
+            for t in (
+                "nss_two_body_orbit",
+                "vari_summary",
+                "vari_eclipsing_binary",
+                "vari_rotation_modulation",
+            )
+        ):
+            return httpx.Response(200, json={"rows": []})
+        return httpx.Response(
+            200,
+            json={
+                "rows": [
+                    {
+                        "source_id": 9001,
+                        "ra": 11.0,
+                        "dec": 21.0,
+                        "ruwe": 1.0,
+                        "phot_g_mean_mag": 14.0,
+                    }
+                ]
+            },
+        )
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(GAIA_DR4_TAP_ENDPOINT).mock(side_effect=_timeout_dispatch)
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache_to",
+                max_retries=0,
+            )
+            res_to = await plugin.fetch_batch([cand], client, batch_size=10)
+
+    assert res_to["CTRL_001"].status == FetchStatus.TIMEOUT_UNVERIFIED
+
+    # Case 2: vari_summary truncates (len(rows) == maxrec == 2) -> TRUNCATED_ABORT + warning.
+    def _trunc_dispatch(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode("utf-8", errors="replace")
+        if "vari_summary" in body:
+            return httpx.Response(
+                200,
+                json={"rows": [{"source_id": 9001}, {"source_id": 9002}]},
+            )
+        if any(
+            t in body
+            for t in (
+                "nss_two_body_orbit",
+                "nss_acceleration_astro",
+                "vari_eclipsing_binary",
+                "vari_rotation_modulation",
+            )
+        ):
+            return httpx.Response(200, json={"rows": []})
+        return httpx.Response(
+            200,
+            json={
+                "rows": [
+                    {
+                        "source_id": 9001,
+                        "ra": 11.0,
+                        "dec": 21.0,
+                        "ruwe": 1.0,
+                        "phot_g_mean_mag": 14.0,
+                    }
+                ]
+            },
+        )
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(GAIA_DR4_TAP_ENDPOINT).mock(side_effect=_trunc_dispatch)
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache_trunc",
+                max_retries=0,
+            )
+            res_trunc = await plugin.fetch_batch([cand], client, batch_size=10)
+
+    assert res_trunc["CTRL_001"].status == FetchStatus.TRUNCATED_ABORT
+    assert any("tap_truncated_abort" in w for w in res_trunc["CTRL_001"].warnings)

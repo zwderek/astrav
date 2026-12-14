@@ -971,6 +971,9 @@ class GaiaDr4SurveyPlugin:
         vari_rot_by_sid: dict[int, dict[str, Any]] = {}
         source_chunk_status: dict[int, FetchStatus] = {}
         source_chunk_sha: dict[int, str] = {}
+        source_chunk_warnings: dict[int, list[str]] = {}
+        aux_statuses_by_sid: dict[int, list[FetchStatus]] = {}
+        aux_warnings_by_sid: dict[int, list[str]] = {}
 
         async def _fetch_source_chunk(sids: Sequence[int], idx: int) -> None:
             async with sem:
@@ -985,6 +988,8 @@ class GaiaDr4SurveyPlugin:
             for sid in sids:
                 source_chunk_status[sid] = p_src.status
                 source_chunk_sha[sid] = p_src.query_sha256
+                if p_src.warnings:
+                    source_chunk_warnings.setdefault(sid, []).extend(p_src.warnings)
             corrected, _ = normalize_gaia_dr4_obmt(p_src.records)
             for rec in corrected:
                 sid = _parse_int(rec.get("source_id"))
@@ -1008,6 +1013,10 @@ class GaiaDr4SurveyPlugin:
                     candidate_id=f"{tag}_batch_{idx}",
                     maxrec=self.maxrec,
                 )
+            for sid in sids:
+                aux_statuses_by_sid.setdefault(sid, []).append(p_aux.status)
+                if p_aux.warnings:
+                    aux_warnings_by_sid.setdefault(sid, []).extend(p_aux.warnings)
             for rec in p_aux.records:
                 sid = _parse_int(rec.get("source_id"))
                 if sid is not None:
@@ -1138,6 +1147,7 @@ class GaiaDr4SurveyPlugin:
             elif cid in target_sid_by_cid:
                 sid = target_sid_by_cid[cid]
                 q_sha = q_sha or source_chunk_sha.get(sid, "")
+                warns.extend(source_chunk_warnings.get(sid, ()))
                 chunk_st = source_chunk_status.get(sid, FetchStatus.EMPTY_VERIFIED)
                 if chunk_st in (
                     FetchStatus.TRUNCATED_ABORT,
@@ -1151,6 +1161,9 @@ class GaiaDr4SurveyPlugin:
                     c_status = FetchStatus.OK
                 else:
                     c_status = FetchStatus.EMPTY_VERIFIED
+                for aux_st in aux_statuses_by_sid.get(sid, ()):
+                    c_status = _merge_fetch_status(c_status, aux_st)
+                warns.extend(aux_warnings_by_sid.get(sid, ()))
 
             nb_metrics: dict[str, Any] | None = None
             if cid in neighbor_by_cid:

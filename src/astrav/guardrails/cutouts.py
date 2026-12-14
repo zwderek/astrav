@@ -221,34 +221,54 @@ class OpticalSecondaryPeakResult(BaseModel):
     pixel_scale_arcsec: float = Field(gt=0.0)
 
 
-def infer_pixel_scale_arcsec(band: str, path: Path | None = None) -> float:
-    """Return pixel scale [arcsec/px] from FITS WCS header or deterministic band defaults."""
-    if path is not None and path.is_file():
-        try:
-            with fits.open(path, memmap=True, decompress_in_memory=False) as hdul:
-                for hdu in hdul:
-                    hdr = getattr(hdu, "header", None)
-                    if hdr is None:
-                        continue
-                    for key in ("PIXSCALE", "SECPIX", "PIXSCAL1"):
-                        val = hdr.get(key)
-                        if isinstance(val, int | float) and math.isfinite(float(val)) and val > 0.0:
-                            return float(val)
-                    cd11 = hdr.get("CD1_1")
-                    cd12 = hdr.get("CD1_2", 0.0)
-                    if isinstance(cd11, int | float) and isinstance(cd12, int | float):
-                        scale_deg = math.hypot(float(cd11), float(cd12))
-                        if math.isfinite(scale_deg) and scale_deg > 0.0:
-                            return scale_deg * 3600.0
-                    cdelt1 = hdr.get("CDELT1")
-                    if (
-                        isinstance(cdelt1, int | float)
-                        and math.isfinite(float(cdelt1))
-                        and abs(float(cdelt1)) > 0.0
-                    ):
-                        return abs(float(cdelt1)) * 3600.0
-        except OSError:
-            pass
+def read_fits_pixel_scale_arcsec(path: Path | None) -> float | None:
+    """Return pixel scale [arcsec/px] from FITS header keywords/WCS, or ``None`` if absent."""
+    if path is None or not path.is_file():
+        return None
+    try:
+        with fits.open(path, memmap=True, decompress_in_memory=False) as hdul:
+            for hdu in hdul:
+                hdr = getattr(hdu, "header", None)
+                if hdr is None:
+                    continue
+                for key in ("PIXSCALE", "SECPIX", "PIXSCAL1"):
+                    val = hdr.get(key)
+                    if isinstance(val, int | float) and math.isfinite(float(val)) and val > 0.0:
+                        return float(val)
+                cd11 = hdr.get("CD1_1")
+                cd12 = hdr.get("CD1_2", 0.0)
+                if isinstance(cd11, int | float) and isinstance(cd12, int | float):
+                    scale_deg = math.hypot(float(cd11), float(cd12))
+                    if math.isfinite(scale_deg) and scale_deg > 0.0:
+                        return scale_deg * 3600.0
+                cdelt1 = hdr.get("CDELT1")
+                if (
+                    isinstance(cdelt1, int | float)
+                    and math.isfinite(float(cdelt1))
+                    and abs(float(cdelt1)) > 0.0
+                ):
+                    return abs(float(cdelt1)) * 3600.0
+    except OSError:
+        pass
+    return None
+
+
+def infer_pixel_scale_arcsec(
+    band: str,
+    path: Path | None = None,
+    *,
+    fallback_scale_arcsec: float | None = None,
+) -> float:
+    """Return pixel scale [arcsec/px], preferring FITS header scale over scalar or band defaults."""
+    header_scale = read_fits_pixel_scale_arcsec(path)
+    if header_scale is not None:
+        return header_scale
+    if (
+        fallback_scale_arcsec is not None
+        and math.isfinite(fallback_scale_arcsec)
+        and fallback_scale_arcsec > 0.0
+    ):
+        return float(fallback_scale_arcsec)
     low = band.strip().lower()
     for token, scale in DEFAULT_BAND_PIXEL_SCALE_ARCSEC:
         if token in low:

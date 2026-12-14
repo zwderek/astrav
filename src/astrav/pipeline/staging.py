@@ -6,7 +6,7 @@ import json
 import math
 import shutil
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -38,12 +38,8 @@ from astrav.guardrails.astrometry import (
 )
 from astrav.guardrails.blends import BlendInput
 from astrav.guardrails.cutouts import (
-    DEFAULT_OPTICAL_MIN_FLUX_RATIO,
-    DEFAULT_OPTICAL_OUTER_RADIUS_ARCSEC,
     MAX_CUTOUT_SIDE_PX,
-    detect_optical_secondary_peaks,
     infer_pixel_scale_arcsec,
-    is_radio_band,
     load_cutout,
 )
 from astrav.guardrails.photometry import (
@@ -158,6 +154,14 @@ def _finite_float(val: Any) -> float | None:
     return None
 
 
+def _first_finite_float(*values: Any) -> float | None:
+    for val in values:
+        parsed = _finite_float(val)
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def _finite_int(val: Any) -> int | None:
     num = _finite_float(val)
     if num is None:
@@ -264,45 +268,37 @@ def _extract_photometry_from_surveys(
             points_by_band[band] = pt
 
     # 1. Gaia G, BP, RP (direct magnitude -> Gaia photo-electron flux -> (G, BP-RP) fallback).
-    g_mag = _finite_float(gaia_rec.get("phot_g_mean_mag")) or _finite_float(
-        meta.get("phot_g_mean_mag")
-    )
-    g_err = _finite_float(gaia_rec.get("phot_g_mean_mag_error")) or _finite_float(
-        meta.get("phot_g_mean_mag_error")
+    g_mag = _first_finite_float(gaia_rec.get("phot_g_mean_mag"), meta.get("phot_g_mean_mag"))
+    g_err = _first_finite_float(
+        gaia_rec.get("phot_g_mean_mag_error"), meta.get("phot_g_mean_mag_error")
     )
     _add("GAIA_G", g_mag, g_err, _MIN_MAG_ERR_FLOOR)
 
-    bp_mag = _finite_float(gaia_rec.get("phot_bp_mean_mag")) or _finite_float(
-        meta.get("phot_bp_mean_mag")
-    )
-    bp_err = _finite_float(gaia_rec.get("phot_bp_mean_mag_error")) or _finite_float(
-        meta.get("phot_bp_mean_mag_error")
+    bp_mag = _first_finite_float(gaia_rec.get("phot_bp_mean_mag"), meta.get("phot_bp_mean_mag"))
+    bp_err = _first_finite_float(
+        gaia_rec.get("phot_bp_mean_mag_error"), meta.get("phot_bp_mean_mag_error")
     )
     if bp_mag is None:
         bp_mag, bp_err_f = _flux_to_vega_mag_and_err(
-            _finite_float(gaia_rec.get("phot_bp_mean_flux"))
-            or _finite_float(meta.get("phot_bp_mean_flux")),
+            _first_finite_float(gaia_rec.get("phot_bp_mean_flux"), meta.get("phot_bp_mean_flux")),
             _finite_float(gaia_rec.get("phot_bp_mean_flux_error")),
             _GAIA_BP_VEGA_ZP,
         )
-        bp_err = bp_err or bp_err_f
+        bp_err = bp_err if bp_err is not None else bp_err_f
 
-    rp_mag = _finite_float(gaia_rec.get("phot_rp_mean_mag")) or _finite_float(
-        meta.get("phot_rp_mean_mag")
-    )
-    rp_err = _finite_float(gaia_rec.get("phot_rp_mean_mag_error")) or _finite_float(
-        meta.get("phot_rp_mean_mag_error")
+    rp_mag = _first_finite_float(gaia_rec.get("phot_rp_mean_mag"), meta.get("phot_rp_mean_mag"))
+    rp_err = _first_finite_float(
+        gaia_rec.get("phot_rp_mean_mag_error"), meta.get("phot_rp_mean_mag_error")
     )
     if rp_mag is None:
         rp_mag, rp_err_f = _flux_to_vega_mag_and_err(
-            _finite_float(gaia_rec.get("phot_rp_mean_flux"))
-            or _finite_float(meta.get("phot_rp_mean_flux")),
+            _first_finite_float(gaia_rec.get("phot_rp_mean_flux"), meta.get("phot_rp_mean_flux")),
             _finite_float(gaia_rec.get("phot_rp_mean_flux_error")),
             _GAIA_RP_VEGA_ZP,
         )
-        rp_err = rp_err or rp_err_f
+        rp_err = rp_err if rp_err is not None else rp_err_f
 
-    bp_rp = _finite_float(gaia_rec.get("bp_rp")) or _finite_float(meta.get("bp_rp"))
+    bp_rp = _first_finite_float(gaia_rec.get("bp_rp"), meta.get("bp_rp"))
     if bp_mag is None and rp_mag is None and g_mag is not None and bp_rp is not None:
         bp_mag = g_mag + 0.35 * bp_rp
         rp_mag = bp_mag - bp_rp
@@ -366,18 +362,18 @@ def _extract_photometry_from_surveys(
         ("WISE_W4", 3, "w4mpro", "w4sigmpro", "w4mpro_error", None, None),
     )
     for band, idx, m_key, sig_key, meta_err_key, lc_key, unwise_key in wise_specs:
-        w_mag = (
-            _finite_float(neo_rec.get(m_key))
-            or _finite_float(allwise.get(m_key))
-            or (_finite_float(lc_stats.get(lc_key)) if lc_key is not None else None)
-            or _finite_float(meta.get(m_key))
-            or (_finite_float(meta.get(unwise_key)) if unwise_key is not None else None)
+        w_mag = _first_finite_float(
+            neo_rec.get(m_key),
+            allwise.get(m_key),
+            lc_stats.get(lc_key) if lc_key is not None else None,
+            meta.get(m_key),
+            meta.get(unwise_key) if unwise_key is not None else None,
         )
-        w_err = (
-            _finite_float(allwise.get(sig_key))
-            or _finite_float(neo_rec.get(sig_key))
-            or _finite_float(meta.get(sig_key))
-            or _finite_float(meta.get(meta_err_key))
+        w_err = _first_finite_float(
+            allwise.get(sig_key),
+            neo_rec.get(sig_key),
+            meta.get(sig_key),
+            meta.get(meta_err_key),
         )
         if w_mag is not None and _is_wise_detection(ph_qual, idx, w_err):
             _add(band, w_mag, w_err, _DEFAULT_WISE_MAG_ERR)
@@ -466,9 +462,10 @@ def _build_astrometry_payload(
     gaia_rec = _first_record(payloads_by_plugin.get("gaia_dr4"))
     vet_rec = _first_record(payloads_by_plugin.get("vetting"))
 
-    ref_epoch = _finite_float(gaia_rec.get("ref_epoch")) or candidate.epoch_jyear
-    if not (1900.0 <= ref_epoch <= 2100.0):
-        ref_epoch = 2016.0
+    raw_ref_epoch = _first_finite_float(gaia_rec.get("ref_epoch"), candidate.epoch_jyear)
+    ref_epoch = (
+        raw_ref_epoch if raw_ref_epoch is not None and 1900.0 <= raw_ref_epoch <= 2100.0 else 2016.0
+    )
 
     pmra = _finite_float(gaia_rec.get("pmra"))
     if pmra is None:
@@ -477,9 +474,7 @@ def _build_astrometry_payload(
     if pmdec is None:
         pmdec = candidate.pmdec_mas_yr
 
-    rv = _finite_float(gaia_rec.get("radial_velocity")) or _finite_float(
-        meta.get("radial_velocity_km_s")
-    )
+    rv = _first_finite_float(gaia_rec.get("radial_velocity"), meta.get("radial_velocity_km_s"))
     if rv is None:
         simbad = _as_dict(vet_rec.get("simbad"))
         matches = _as_list(simbad.get("matches"))
@@ -509,9 +504,11 @@ def _build_astrometry_payload(
         raw_astro["parallax_error_mas"] = round(parallax_err, 6)
 
     for prefix in ("geo", "photogeo"):
-        lo = _finite_float(gaia_rec.get(f"r_lo_{prefix}_pc") or meta.get(f"r_lo_{prefix}_pc"))
-        med = _finite_float(gaia_rec.get(f"r_med_{prefix}_pc") or meta.get(f"r_med_{prefix}_pc"))
-        hi = _finite_float(gaia_rec.get(f"r_hi_{prefix}_pc") or meta.get(f"r_hi_{prefix}_pc"))
+        lo = _first_finite_float(gaia_rec.get(f"r_lo_{prefix}_pc"), meta.get(f"r_lo_{prefix}_pc"))
+        med = _first_finite_float(
+            gaia_rec.get(f"r_med_{prefix}_pc"), meta.get(f"r_med_{prefix}_pc")
+        )
+        hi = _first_finite_float(gaia_rec.get(f"r_hi_{prefix}_pc"), meta.get(f"r_hi_{prefix}_pc"))
         if (
             med is not None
             and med > 0.0
@@ -621,12 +618,45 @@ def _extract_simbad_otype(vet_rec: Mapping[str, Any], meta: Mapping[str, Any]) -
     return "|".join(acc) if acc else tokens[0][:64]
 
 
-def _is_optical_cutout_band_name(band: str) -> bool:
-    low = band.strip().lower()
-    if "resid" in low or is_radio_band(low):
-        return False
-    wise_tokens = ("wise", "unwise", "allwise", "neowise", "w1", "w2", "w3", "w4")
-    return not any(tok == low or tok in low.split("_") or "wise" in low for tok in wise_tokens)
+_EB_VARIABLE_CLASSES: frozenset[str] = frozenset({"EB", "EA", "EW", "ECL", "ECLIPSING_BINARY"})
+
+
+def _extract_gaia_variability_classification(
+    gaia_rec: Mapping[str, Any],
+    meta: Mapping[str, Any],
+) -> tuple[str | None, float | None]:
+    raw_cls = (
+        gaia_rec.get("gaia_phot_variable_best_class")
+        or gaia_rec.get("phot_variable_best_class")
+        or meta.get("gaia_phot_variable_best_class")
+    )
+    best_cls = raw_cls.strip()[:64] if isinstance(raw_cls, str) and raw_cls.strip() else None
+    raw_score = _first_finite_float(
+        gaia_rec.get("gaia_phot_variable_score"),
+        gaia_rec.get("phot_variable_score"),
+        meta.get("gaia_phot_variable_score"),
+    )
+    score = round(raw_score, 6) if raw_score is not None and 0.0 <= raw_score <= 1.0 else None
+    return best_cls, score
+
+
+def _resolve_varwise_eb(
+    neo_rec: Mapping[str, Any],
+    meta: Mapping[str, Any],
+) -> tuple[bool | None, str | None]:
+    raw_cls = neo_rec.get("varwise_class")
+    if not (isinstance(raw_cls, str) and raw_cls.strip()):
+        raw_cls = meta.get("varwise_class")
+    vw_cls = raw_cls.strip()[:64] if isinstance(raw_cls, str) and raw_cls.strip() else None
+
+    vw_is_eb: bool | None = None
+    if "varwise_is_eb" in neo_rec and neo_rec["varwise_is_eb"] is not None:
+        vw_is_eb = bool(neo_rec["varwise_is_eb"])
+    elif "varwise_is_eb" in meta and meta["varwise_is_eb"] is not None:
+        vw_is_eb = bool(meta["varwise_is_eb"])
+    elif vw_cls is not None and vw_cls.upper().replace(" ", "_") in _EB_VARIABLE_CLASSES:
+        vw_is_eb = True
+    return vw_is_eb, vw_cls
 
 
 def _compute_calibrated_excess_diagnostics(
@@ -760,6 +790,12 @@ def _build_variability_payload(
     if isinstance(raw_gflag, str) and raw_gflag.strip():
         raw_var["gaia_phot_variable_flag"] = raw_gflag.strip()[:64]
 
+    best_cls, best_score = _extract_gaia_variability_classification(gaia_rec, meta)
+    if best_cls is not None:
+        raw_var["gaia_phot_variable_best_class"] = best_cls
+    if best_score is not None:
+        raw_var["gaia_phot_variable_score"] = best_score
+
     if "has_vari_eclipsing_binary" in gaia_rec:
         raw_var["gaia_vari_eclipsing_binary"] = bool(gaia_rec["has_vari_eclipsing_binary"])
     elif "gaia_vari_eclipsing_binary" in gaia_rec:
@@ -770,15 +806,11 @@ def _build_variability_payload(
     elif "gaia_vari_rotation_modulation" in gaia_rec:
         raw_var["gaia_vari_rotation_modulation"] = bool(gaia_rec["gaia_vari_rotation_modulation"])
 
-    for vw_bool_key in ("varwise_is_eb",):
-        if vw_bool_key in neo_rec and neo_rec[vw_bool_key] is not None:
-            raw_var[vw_bool_key] = bool(neo_rec[vw_bool_key])
-        elif vw_bool_key in meta and meta[vw_bool_key] is not None:
-            raw_var[vw_bool_key] = bool(meta[vw_bool_key])
-
-    vw_cls = neo_rec.get("varwise_class") or meta.get("varwise_class")
-    if isinstance(vw_cls, str) and vw_cls.strip():
-        raw_var["varwise_class"] = vw_cls.strip()[:64]
+    vw_is_eb, vw_cls = _resolve_varwise_eb(neo_rec, meta)
+    if vw_is_eb is not None:
+        raw_var["varwise_is_eb"] = vw_is_eb
+    if vw_cls is not None:
+        raw_var["varwise_class"] = vw_cls
 
     if not raw_var and calibration_ref is None:
         return None
@@ -800,8 +832,6 @@ def _build_blend_payload(
     *,
     verified_deblending_resolution_arcsec: float | None = None,
     calibration_ref: CalibrationReference | None = None,
-    staged_band_scales: Mapping[str, float] | None = None,
-    cand_in: Path | None = None,
 ) -> dict[str, Any]:
     """Build Plane B ``blend.json`` mapping Gaia, NEOWISE, Legacy, and Radio diagnostics."""
     meta = candidate.metadata
@@ -809,6 +839,7 @@ def _build_blend_payload(
     gaia_rec = _first_record(gaia_payload)
     neo_rec = _first_record(payloads_by_plugin.get("neowise"))
     allwise = _as_dict(neo_rec.get("allwise"))
+    leg_rec = _first_record(payloads_by_plugin.get("legacy_dr10"))
     rad_rec = _first_record(payloads_by_plugin.get("radio_cutout"))
     vet_rec = _first_record(payloads_by_plugin.get("vetting"))
 
@@ -823,11 +854,16 @@ def _build_blend_payload(
         aw_ra = _finite_float(allwise.get("ra"))
         aw_dec = _finite_float(allwise.get("dec"))
         if aw_ra is not None and aw_dec is not None:
-            g_ra = _finite_float(gaia_rec.get("ra")) or candidate.ra_deg
-            g_dec = _finite_float(gaia_rec.get("dec")) or candidate.dec_deg
-            epoch = _finite_float(astrometry_dict.get("epoch_jyear")) or candidate.epoch_jyear
-            pmra = _finite_float(astrometry_dict.get("pmra_mas_yr")) or 0.0
-            pmdec = _finite_float(astrometry_dict.get("pmdec_mas_yr")) or 0.0
+            raw_g_ra = _finite_float(gaia_rec.get("ra"))
+            g_ra = raw_g_ra if raw_g_ra is not None else candidate.ra_deg
+            raw_g_dec = _finite_float(gaia_rec.get("dec"))
+            g_dec = raw_g_dec if raw_g_dec is not None else candidate.dec_deg
+            raw_epoch = _finite_float(astrometry_dict.get("epoch_jyear"))
+            epoch = raw_epoch if raw_epoch is not None else candidate.epoch_jyear
+            raw_pmra = _finite_float(astrometry_dict.get("pmra_mas_yr"))
+            pmra = raw_pmra if raw_pmra is not None else 0.0
+            raw_pmdec = _finite_float(astrometry_dict.get("pmdec_mas_yr"))
+            pmdec = raw_pmdec if raw_pmdec is not None else 0.0
             prop = propagate_epoch(
                 EpochPropagationInput(
                     ra_deg=g_ra % 360.0,
@@ -973,6 +1009,32 @@ def _build_blend_payload(
         elif gaia_rec:
             blend["gaia_vari_eclipsing_binary"] = False
 
+        best_cls, best_score = _extract_gaia_variability_classification(gaia_rec, meta)
+        if best_cls is not None:
+            blend["gaia_phot_variable_best_class"] = best_cls
+        if best_score is not None:
+            blend["gaia_phot_variable_score"] = best_score
+
+        vw_is_eb, _ = _resolve_varwise_eb(neo_rec, meta)
+        if vw_is_eb is not None:
+            blend["varwise_is_eb"] = vw_is_eb
+
+        euclid_summary = _as_dict(meta.get("euclid_summary"))
+        if (
+            "euclid_mer_neighbor_within_1p5arcsec" in leg_rec
+            and leg_rec["euclid_mer_neighbor_within_1p5arcsec"] is not None
+        ):
+            blend["euclid_mer_neighbor_within_1p5arcsec"] = bool(
+                leg_rec["euclid_mer_neighbor_within_1p5arcsec"]
+            )
+        elif (
+            "euclid_mer_neighbor_within_1p5arcsec" in euclid_summary
+            and euclid_summary["euclid_mer_neighbor_within_1p5arcsec"] is not None
+        ):
+            blend["euclid_mer_neighbor_within_1p5arcsec"] = bool(
+                euclid_summary["euclid_mer_neighbor_within_1p5arcsec"]
+            )
+
         simbad_otype = _extract_simbad_otype(vet_rec, meta)
         if simbad_otype is not None:
             blend["simbad_otype"] = simbad_otype
@@ -980,44 +1042,6 @@ def _build_blend_payload(
         blend["residual_dipole_g_bins"] = [
             b.model_dump(mode="json") for b in calibration_ref.residual_dipole_g_bins
         ]
-
-        scales = dict(staged_band_scales or {})
-        opt_band_scales = {
-            b: sc
-            for b, sc in scales.items()
-            if _is_optical_cutout_band_name(b) and 0.0 < sc <= 30.0
-        }
-        resid_scales = [sc for b, sc in scales.items() if "resid" in b.lower() and 0.0 < sc <= 30.0]
-        if opt_band_scales:
-            blend["optical_pixel_scale_arcsec"] = round(min(opt_band_scales.values()), 6)
-            distinct_opt_scales = {round(sc, 4) for sc in opt_band_scales.values()}
-            if len(distinct_opt_scales) > 1 and cand_in is not None:
-                opt_results = []
-                for b_name, b_scale in sorted(opt_band_scales.items()):
-                    cut_path = cand_in / f"{b_name}{CUTOUT_SUFFIX}"
-                    if cut_path.is_file():
-                        opt_results.append(
-                            detect_optical_secondary_peaks(
-                                load_cutout(cut_path),
-                                max_radius_arcsec=DEFAULT_OPTICAL_OUTER_RADIUS_ARCSEC,
-                                pixel_scale_arcsec=b_scale,
-                                min_flux_ratio=DEFAULT_OPTICAL_MIN_FLUX_RATIO,
-                            )
-                        )
-                if opt_results:
-                    blend["optical_secondary_peaks_in_6as"] = max(
-                        (r.n_peaks for r in opt_results), default=0
-                    )
-                    blend["optical_secondary_max_flux_ratio"] = round(
-                        max((r.max_flux_ratio for r in opt_results), default=0.0), 6
-                    )
-                    offsets = [
-                        r.min_offset_arcsec for r in opt_results if r.min_offset_arcsec is not None
-                    ]
-                    if offsets:
-                        blend["optical_secondary_min_offset_arcsec"] = round(min(offsets), 6)
-        if resid_scales:
-            blend["residual_pixel_scale_arcsec"] = round(min(resid_scales), 6)
 
         BlendInput.model_validate({"candidate_id": candidate.candidate_id, **blend})
 
@@ -1434,55 +1458,66 @@ def evaluate_modality_coverage(
     }
 
 
+def _iter_health_statuses(
+    payload_items: Any,
+    *,
+    default_name: str = "unknown",
+) -> Iterator[tuple[str, Any]]:
+    """Yield ``(source_key, raw_status)`` pairs across flat or nested survey payloads."""
+    if isinstance(payload_items, SurveyPayload):
+        raw_dict = payload_items.model_dump(mode="json")
+        plugin_name = str(raw_dict.get("survey_name") or default_name).strip() or default_name
+        if "status" in raw_dict:
+            yield plugin_name, raw_dict.get("status")
+        rec = _first_record(raw_dict)
+        for tier_name, tier_st in _as_dict(rec.get("tier_statuses")).items():
+            yield f"{plugin_name}.{tier_name}", tier_st
+        for srv_name, srv_info in _as_dict(rec.get("per_survey")).items():
+            if isinstance(srv_info, Mapping):
+                yield f"{plugin_name}.{srv_name}", srv_info.get("status")
+        for sub_name, sub_st in _as_dict(rec.get("sub_statuses")).items():
+            yield f"{plugin_name}.{sub_name}", sub_st
+        return
+
+    if isinstance(payload_items, Mapping):
+        if "status" in payload_items and isinstance(payload_items.get("status"), FetchStatus | str):
+            plugin_name = (
+                str(payload_items.get("survey_name") or default_name).strip() or default_name
+            )
+            yield plugin_name, payload_items.get("status")
+            rec = _first_record(payload_items)
+            for tier_name, tier_st in _as_dict(rec.get("tier_statuses")).items():
+                yield f"{plugin_name}.{tier_name}", tier_st
+            for srv_name, srv_info in _as_dict(rec.get("per_survey")).items():
+                if isinstance(srv_info, Mapping):
+                    yield f"{plugin_name}.{srv_name}", srv_info.get("status")
+            for sub_name, sub_st in _as_dict(rec.get("sub_statuses")).items():
+                yield f"{plugin_name}.{sub_name}", sub_st
+            return
+        for key, value in payload_items.items():
+            yield from _iter_health_statuses(value, default_name=str(key))
+        return
+
+    if isinstance(payload_items, Sequence) and not isinstance(
+        payload_items, str | bytes | bytearray
+    ):
+        for elem in payload_items:
+            yield from _iter_health_statuses(elem, default_name=default_name)
+
+
 def summarize_sub_source_health(
-    payload_items: Mapping[str, Mapping[str, Any]] | Sequence[Any],
+    payload_items: Mapping[str, Any] | Sequence[Any],
 ) -> dict[str, dict[str, Any]]:
     """Aggregate per-survey and per-sub-archive status counts and failure rates."""
     counts_by_source: dict[str, dict[str, int]] = {}
 
-    def _record_status(source_key: str, raw_status: Any) -> None:
+    for source_key, raw_status in _iter_health_statuses(payload_items):
         s_val = raw_status.value if isinstance(raw_status, FetchStatus) else str(raw_status or "")
         s_clean = s_val.strip().upper()
         if s_clean not in _VALID_FETCH_STATUSES:
-            return
+            continue
         bucket = counts_by_source.setdefault(source_key, dict.fromkeys(_ALL_STATUS_KEYS, 0))
         bucket[s_clean] += 1
-
-    def _consume_payload(default_name: str, item: Any) -> None:
-        raw_dict = (
-            item.model_dump(mode="json")
-            if isinstance(item, SurveyPayload)
-            else (dict(item) if isinstance(item, Mapping) else None)
-        )
-        if raw_dict is None:
-            return
-        plugin_name = str(raw_dict.get("survey_name") or default_name).strip() or default_name
-        if "status" in raw_dict:
-            _record_status(plugin_name, raw_dict.get("status"))
-        rec = _first_record(raw_dict)
-        for tier_name, tier_st in _as_dict(rec.get("tier_statuses")).items():
-            _record_status(f"{plugin_name}.{tier_name}", tier_st)
-        for srv_name, srv_info in _as_dict(rec.get("per_survey")).items():
-            if isinstance(srv_info, Mapping):
-                _record_status(f"{plugin_name}.{srv_name}", srv_info.get("status"))
-        for sub_name, sub_st in _as_dict(rec.get("sub_statuses")).items():
-            _record_status(f"{plugin_name}.{sub_name}", sub_st)
-
-    entries: Sequence[Any] = (
-        list(payload_items.values()) if isinstance(payload_items, Mapping) else payload_items
-    )
-    for elem in entries:
-        if isinstance(elem, SurveyPayload):
-            _consume_payload(elem.survey_name, elem)
-        elif (
-            isinstance(elem, Mapping)
-            and "status" in elem
-            and ("survey_name" in elem or "records" in elem)
-        ):
-            _consume_payload(str(elem.get("survey_name") or "unknown"), elem)
-        elif isinstance(elem, Mapping):
-            for p_name, p_payload in elem.items():
-                _consume_payload(str(p_name), p_payload)
 
     summary: dict[str, dict[str, Any]] = {}
     for source_key in sorted(counts_by_source):
@@ -1587,8 +1622,7 @@ def check_sub_source_health(
             active_totals[key] = tot
             failure_counts[key] = min(max(0, fails), tot)
     else:
-
-        def _record(source_key: str, raw_status: Any) -> None:
+        for source_key, raw_status in _iter_health_statuses(payload_items):
             s_val = (
                 raw_status.value if isinstance(raw_status, FetchStatus) else str(raw_status or "")
             )
@@ -1597,50 +1631,14 @@ def check_sub_source_health(
                 not_run_counts[source_key] = not_run_counts.get(source_key, 0) + 1
                 active_totals.setdefault(source_key, 0)
                 failure_counts.setdefault(source_key, 0)
-                return
+                continue
             if s_clean not in _VALID_FETCH_STATUSES:
-                return
+                continue
             active_totals[source_key] = active_totals.get(source_key, 0) + 1
             if s_clean in _UNVERIFIED_STATUS_STRINGS:
                 failure_counts[source_key] = failure_counts.get(source_key, 0) + 1
             else:
                 failure_counts.setdefault(source_key, 0)
-
-        def _consume(default_name: str, item: Any) -> None:
-            raw_dict = (
-                item.model_dump(mode="json")
-                if isinstance(item, SurveyPayload)
-                else (dict(item) if isinstance(item, Mapping) else None)
-            )
-            if raw_dict is None:
-                return
-            plugin_name = str(raw_dict.get("survey_name") or default_name).strip() or default_name
-            if "status" in raw_dict:
-                _record(plugin_name, raw_dict.get("status"))
-            rec = _first_record(raw_dict)
-            for tier_name, tier_st in _as_dict(rec.get("tier_statuses")).items():
-                _record(f"{plugin_name}.{tier_name}", tier_st)
-            for srv_name, srv_info in _as_dict(rec.get("per_survey")).items():
-                if isinstance(srv_info, Mapping):
-                    _record(f"{plugin_name}.{srv_name}", srv_info.get("status"))
-            for sub_name, sub_st in _as_dict(rec.get("sub_statuses")).items():
-                _record(f"{plugin_name}.{sub_name}", sub_st)
-
-        entries: Sequence[Any] = (
-            list(payload_items.values()) if isinstance(payload_items, Mapping) else payload_items
-        )
-        for elem in entries:
-            if isinstance(elem, SurveyPayload):
-                _consume(elem.survey_name, elem)
-            elif (
-                isinstance(elem, Mapping)
-                and "status" in elem
-                and ("survey_name" in elem or "records" in elem)
-            ):
-                _consume(str(elem.get("survey_name") or "unknown"), elem)
-            elif isinstance(elem, Mapping):
-                for p_name, p_payload in elem.items():
-                    _consume(str(p_name), p_payload)
 
     enabled_sources: dict[str, float] = {}
     failing_sources: dict[str, float] = {}
@@ -1854,8 +1852,6 @@ def stage_plane_b_batch(
                 astrometry_dict,
                 verified_deblending_resolution_arcsec=verified_deblend_res,
                 calibration_ref=resolved_cal_ref,
-                staged_band_scales=staged_band_scales,
-                cand_in=cand_in,
             )
             blend_path.write_text(
                 json.dumps(blend_payload, allow_nan=False, sort_keys=True, indent=2) + "\n",

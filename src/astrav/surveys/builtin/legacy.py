@@ -31,6 +31,9 @@ IRSA_SIA_ENDPOINT = "https://irsa.ipac.caltech.edu/SIA"
 EUCLID_DR1_MER_WIDE_TABLE = "euclid_dr1_mer_catalogue_wide_survey"
 EUCLID_DR1_VIS_MOSAIC_COLLECTION = "euclid_dr1_wide_DpdMerBksMosaic"
 EUCLID_DR1_DEEP_MOSAIC_COLLECTION = "euclid_dr1_deep_DpdMerBksMosaic"
+EUCLID_MER_PRIMARY_MAX_SEP_ARCSEC = 0.50
+EUCLID_MER_SAME_STAR_MIN_SEP_ARCSEC = 0.25
+EUCLID_MER_NEIGHBOR_MAX_SEP_ARCSEC = 1.5
 PANSTARRS1_I_HIPS = "CDS/P/PanSTARRS/DR1/i"
 VHS_KS_HIPS = "wfau.roe.ac.uk/P/VISTA/VHS/K"
 UKIDSS_K_HIPS = "wfau.roe.ac.uk/P/UKIDSS/LAS/K"
@@ -669,12 +672,18 @@ class LegacyDr10SurveyPlugin:
             return st_pix, b"", []
 
         expected_bytes = (y1 - y0) * nx * bpe
-        if len(raw_pix) < expected_bytes:
-            return FetchStatus.TIMEOUT_UNVERIFIED, b"", ["euclid_dr1:short_byte_range"]
+        if has_fits_magic(raw_pix):
+            # Server ignored HTTP Range and returned the full FITS file starting at byte 0.
+            if len(raw_pix) >= byte_end + 1:
+                pixel_bytes = raw_pix[byte_start : byte_end + 1]
+            else:
+                return FetchStatus.CLIENT_ERROR, b"", ["euclid_dr1:range_ignored_truncated_fits"]
+        else:
+            if len(raw_pix) < expected_bytes:
+                return FetchStatus.TIMEOUT_UNVERIFIED, b"", ["euclid_dr1:short_byte_range"]
+            pixel_bytes = raw_pix[:expected_bytes]
 
-        arr = np.frombuffer(raw_pix[:expected_bytes], dtype=np.dtype(dtype_str)).reshape(
-            (y1 - y0, nx)
-        )
+        arr = np.frombuffer(pixel_bytes, dtype=np.dtype(dtype_str)).reshape((y1 - y0, nx))
         stamp = np.array(arr[:, x0:x1], dtype=np.float32)
         wcs_slice = cel_wcs.slice((slice(y0, y1), slice(x0, x1)))
         cutout_bytes = _build_cutout_fits_bytes(stamp, wcs_slice=wcs_slice)
@@ -748,16 +757,56 @@ class LegacyDr10SurveyPlugin:
         mer_nearest: float | None = None
         mer_neighbor_1p5 = False
         if mer_matches:
-            mer_nearest = round(mer_matches[0][0], 4)
-            raw_vdet = _finite_float(mer_matches[0][1].get("vis_det"))
+            # Prefer a VIS-detected primary row within 0.5" so NIR-only duplicate rows
+            # do not mask vis_det or trigger false neighbor hits.
+            primary_candidates = [
+                (idx, sep, row)
+                for idx, (sep, row) in enumerate(mer_matches)
+                if sep <= EUCLID_MER_PRIMARY_MAX_SEP_ARCSEC
+            ]
+            if primary_candidates:
+                primary_idx, primary_sep, primary_row = min(
+                    primary_candidates,
+                    key=lambda item: (
+                        0 if (_finite_float(item[2].get("vis_det")) or 0.0) >= 1.0 else 1,
+                        item[1],
+                    ),
+                )
+            else:
+                primary_idx = 0
+                primary_sep, primary_row = mer_matches[0]
+
+            mer_nearest = round(primary_sep, 4)
+            raw_vdet = _finite_float(primary_row.get("vis_det"))
             if raw_vdet is not None:
                 vis_det = raw_vdet >= 1.0
-            if len(mer_matches) > 1:
-                for sep, row in mer_matches[1:]:
-                    vdet_n = _finite_float(row.get("vis_det"))
-                    if sep <= 1.5 and (vdet_n is None or vdet_n >= 1.0):
-                        mer_neighbor_1p5 = True
-                        break
+
+            p_ra = _finite_float(primary_row.get("ra"))
+            p_dec = _finite_float(primary_row.get("dec"))
+            for idx, (sep, row) in enumerate(mer_matches):
+                if idx == primary_idx:
+                    continue
+                n_ra = _finite_float(row.get("ra"))
+                n_dec = _finite_float(row.get("dec"))
+                if (
+                    p_ra is not None
+                    and p_dec is not None
+                    and n_ra is not None
+                    and n_dec is not None
+                ):
+                    sep_from_primary = _angular_sep_arcsec(p_ra, p_dec, n_ra, n_dec)
+                else:
+                    sep_from_primary = sep
+                if (
+                    sep_from_primary < EUCLID_MER_SAME_STAR_MIN_SEP_ARCSEC
+                    or sep_from_primary > EUCLID_MER_NEIGHBOR_MAX_SEP_ARCSEC
+                ):
+                    continue
+                vdet_n = _finite_float(row.get("vis_det"))
+                spurious_n = _finite_float(row.get("spurious_flag"))
+                if (vdet_n is None or vdet_n >= 1.0) and (spurious_n is None or spurious_n == 0.0):
+                    mer_neighbor_1p5 = True
+                    break
 
         # Resolve VIS mosaic science FITS via IRSA SIAv2 (wide -> deep fallback).
         if sia_payload is None:

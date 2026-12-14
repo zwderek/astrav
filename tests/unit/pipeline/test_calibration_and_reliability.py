@@ -46,6 +46,7 @@ from astrav.pipeline.staging import (
     check_sub_source_health,
     execute_plane_b_batch,
     stage_plane_b_batch,
+    summarize_sub_source_health,
 )
 from astrav.stores.artifacts import LocalArtifactStore
 from astrav.stores.state_sqlite import InProcessRateLimitLease, SqliteStateStore
@@ -605,9 +606,15 @@ def test_calibrated_staging_variability_handoff_and_plane_b_execution(tmp_path: 
     assert blend_json["excess_snr"] > 10.0
     assert blend_json["w3_excess_snr"] > 10.0
     assert blend_json["excess_flux_err_mjy"] > 0.0
-    assert blend_json["optical_pixel_scale_arcsec"] == pytest.approx(0.262, rel=1e-3)
-    assert blend_json["residual_pixel_scale_arcsec"] == pytest.approx(0.262, rel=1e-3)
+    assert "optical_pixel_scale_arcsec" not in blend_json
+    assert "residual_pixel_scale_arcsec" not in blend_json
+    assert "optical_secondary_peaks_in_6as" not in blend_json
     assert len(blend_json["residual_dipole_g_bins"]) == 2
+
+    with fits.open(cand_dir / "ls_dr10.fits.fz") as hdul:
+        assert hdul[1].header["PIXSCALE"] == pytest.approx(0.262, rel=1e-3)
+    with fits.open(cand_dir / "ls_dr10_resid.fits.fz") as hdul:
+        assert hdul[1].header["PIXSCALE"] == pytest.approx(0.262, rel=1e-3)
 
     var_json = json.loads((cand_dir / VARIABILITY_FILE).read_text(encoding="utf-8"))
     assert var_json["stetson_j_w1_w2"] == pytest.approx(2.45)
@@ -708,3 +715,306 @@ def test_marimo_human_decision_logger_is_append_only_without_mutating_artifacts(
             elapsed_minutes=1.0,
             runs_dir=runs_dir,
         )
+
+
+def test_nested_harvest_health_gate_and_cli_harvest_enforcement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nested ``harvest_batch`` payloads trigger ``check_sub_source_health`` in API and CLI."""
+    from astrav.cli import main as cli_main
+
+    timed_out = [
+        [
+            SurveyPayload(
+                survey_name="gaia_dr4",
+                candidate_id=f"C_{idx}",
+                status=FetchStatus.TIMEOUT_UNVERIFIED,
+                row_count=0,
+                records=[],
+            ),
+            SurveyPayload(
+                survey_name="neowise",
+                candidate_id=f"C_{idx}",
+                status=FetchStatus.TIMEOUT_UNVERIFIED,
+                row_count=0,
+                records=[],
+            ),
+        ]
+        for idx in range(3)
+    ]
+    summary = summarize_sub_source_health(timed_out)
+    assert summary["gaia_dr4"]["total"] == 3
+    assert summary["gaia_dr4"]["failure_rate"] == pytest.approx(1.0)
+
+    report = check_sub_source_health(timed_out, max_failure_rate=0.20)
+    assert report.passed is False
+    assert report.overall_enabled_requests == 6
+    assert report.overall_enabled_failures == 6
+    with pytest.raises(SubSourceHealthGateError, match=r"gaia_dr4=100\.0%"):
+        check_sub_source_health(timed_out, max_failure_rate=0.20, raise_on_failure=True)
+
+    table_csv = tmp_path / "cands.csv"
+    table_csv.write_text("candidate_id,ra_deg,dec_deg\nC_0,10.0,5.0\n", encoding="utf-8")
+    settings = AstraSettings(
+        storage=StorageSettings(
+            artifact_uri=f"file://{(tmp_path / 'runs').as_posix()}",
+            sqlite_path=str(tmp_path / "runs" / "astrav.db"),
+            cache_dir=str(tmp_path / "cache"),
+        )
+    )
+
+    async def _fake_harvest_batch(**_: Any) -> dict[str, list[SurveyPayload]]:
+        return {"C_0": timed_out[0]}
+
+    monkeypatch.setattr(cli_main, "_load_settings", lambda *_, **__: settings)
+    monkeypatch.setattr(cli_main, "harvest_batch", _fake_harvest_batch)
+    with pytest.raises(SubSourceHealthGateError, match=r"gaia_dr4=100\.0%"):
+        cli_main.harvest(
+            table=table_csv,
+            run_id="cli_gate_test",
+            max_concurrency=1,
+            moc_dir=tmp_path / "mocs",
+            enforce_health_gate=True,
+            profile=None,
+        )
+
+
+def test_falsy_zero_magnitudes_colors_and_coordinates_preserved(tmp_path: Path) -> None:
+    """``0.0`` values in ``bp_rp``, magnitudes, RV, and ``(ra, dec)`` are never falsy-dropped."""
+    art = LocalArtifactStore(tmp_path / "runs")
+    run_id = "zero_preserve_run"
+    cand = CandidateRecord(
+        candidate_id="CTRL_ZERO_01",
+        ra_deg=0.5,
+        dec_deg=0.5,
+        source_catalog="gaia_dr4_control_500",
+        metadata={
+            "split": "calibrate",
+            "bp_rp": 1.65,
+            "phot_g_mean_mag": 13.8,
+            "radial_velocity_km_s": 42.5,
+            "w1mpro": 12.1,
+            "w2mpro": 12.0,
+            "w3mpro": 11.9,
+            "ks_m": 0.0,
+        },
+    )
+    art.write_json(
+        run_id,
+        "CTRL_ZERO_01/raw/gaia_dr4.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "ra": 0.0,
+                    "dec": 0.0,
+                    "ref_epoch": 2016.0,
+                    "pmra": 0.0,
+                    "pmdec": 0.0,
+                    "radial_velocity": 0.0,
+                    "phot_g_mean_mag": 0.0,
+                    "phot_bp_mean_mag": 0.0,
+                    "phot_rp_mean_mag": 0.0,
+                    "bp_rp": 0.0,
+                }
+            ],
+        },
+    )
+    art.write_json(
+        run_id,
+        "CTRL_ZERO_01/raw/neowise.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "ph_qual": "AAAA",
+                    "w1mpro": 0.0,
+                    "w1sigmpro": 0.02,
+                    "w2mpro": 0.0,
+                    "w2sigmpro": 0.02,
+                    "w3mpro": 0.0,
+                    "w3sigmpro": 0.05,
+                    "allwise": {"ra": 0.0, "dec": 0.0, "ph_qual": "AAAA"},
+                    "lightcurve_stats": {
+                        "n_epochs_clean": 120,
+                        "baseline_years": 9.5,
+                        "stetson_j_w1_w2": 0.0,
+                        "w1_slope_mag_yr": 0.0,
+                        "w2_slope_mag_yr": 0.0,
+                    },
+                }
+            ],
+        },
+    )
+
+    samples = extract_calibration_samples([cand], art, run_id)
+    assert len(samples) == 1
+    sample = samples[0]
+    assert sample.bp_rp == pytest.approx(0.0)
+    assert sample.g_mag == pytest.approx(0.0)
+    assert sample.ks_mag == pytest.approx(0.0)
+    assert sample.w1_mag == pytest.approx(0.0)
+    assert sample.w2_mag == pytest.approx(0.0)
+    assert sample.w3_mag == pytest.approx(0.0)
+
+    cal_ref = fit_calibration_reference(
+        [
+            sample,
+            sample.model_copy(update={"candidate_id": "CTRL_ZERO_02", "bp_rp": 0.4, "g_mag": 5.0}),
+        ],
+        n_color_knots=2,
+        n_dipole_g_bins=1,
+        min_bin_points=1,
+    )
+    in_dir = tmp_path / "stage_zero_in"
+    stage_plane_b_batch(
+        run_id=run_id,
+        candidates=[cand],
+        artifact_store=art,
+        input_dir=in_dir,
+        output_dir=tmp_path / "stage_zero_out",
+        calibration_ref=cal_ref,
+    )
+    cand_dir = in_dir / "CTRL_ZERO_01"
+    phot_doc = json.loads((cand_dir / PHOTOMETRY_FILE).read_text(encoding="utf-8"))
+    astro_doc = json.loads((cand_dir / ASTROMETRY_FILE).read_text(encoding="utf-8"))
+    blend_doc = json.loads((cand_dir / BLEND_FILE).read_text(encoding="utf-8"))
+    assert phot_doc["bp_rp"] == pytest.approx(0.0)
+    assert astro_doc["radial_velocity_km_s"] == pytest.approx(0.0)
+    assert blend_doc["gaia_g_mag"] == pytest.approx(0.0)
+    assert blend_doc["centroid_offset_arcsec"] == pytest.approx(0.0)
+
+
+def test_eb_classification_and_euclid_mer_neighbor_forwarding(tmp_path: Path) -> None:
+    """Gaia ``ECL``, VarWISE ``EW``, SIMBAD ``EB?``, and Euclid neighbors wire to Plane B."""
+    art = LocalArtifactStore(tmp_path / "runs")
+    run_id = "eb_euclid_run"
+    ctrl_samples = [
+        ControlCalibrationSample(
+            candidate_id=f"CTRL_EB_{i}",
+            source_catalog="gaia_dr4_control_500",
+            split="calibrate",
+            bp_rp=0.75 + 0.05 * i,
+            g_mag=13.5 + 0.2 * i,
+            ks_mag=12.0,
+            w1_mag=11.96,
+            w2_mag=11.98,
+            w3_mag=11.92,
+            residual_peak_snr=2.4 + 0.1 * i,
+            stetson_j_w1_w2=0.02 * i,
+            w1_slope_mag_yr=0.0005 * i,
+            w2_slope_mag_yr=0.0006 * i,
+            baseline_years=10.0,
+            n_epochs_clean=200,
+        )
+        for i in range(4)
+    ]
+    cal_ref = fit_calibration_reference(
+        ctrl_samples, n_color_knots=2, n_dipole_g_bins=2, min_bin_points=2
+    )
+
+    cand = CandidateRecord(
+        candidate_id="CH24_26_LIKE",
+        ra_deg=210.0,
+        dec_deg=12.0,
+        source_catalog="contardo_hogg_2024",
+        metadata={"ks_m": 12.10, "varwise_class": "EW"},
+    )
+    art.write_json(
+        run_id,
+        "CH24_26_LIKE/raw/gaia_dr4.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "ra": 210.0,
+                    "dec": 12.0,
+                    "phot_g_mean_mag": 13.7,
+                    "bp_rp": 0.84,
+                    "gaia_phot_variable_flag": "VARIABLE",
+                    "gaia_phot_variable_best_class": "ECL",
+                    "gaia_phot_variable_score": 0.999992,
+                    "has_vari_eclipsing_binary": False,
+                    "has_vari_rotation_modulation": False,
+                }
+            ],
+        },
+    )
+    art.write_json(
+        run_id,
+        "CH24_26_LIKE/raw/neowise.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "ph_qual": "AAAU",
+                    "w1mpro": 11.95,
+                    "w1sigmpro": 0.024,
+                    "w2mpro": 11.30,
+                    "w2sigmpro": 0.025,
+                    "w3mpro": 9.10,
+                    "w3sigmpro": 0.035,
+                    "stetson_j_w1_w2": 4.20,
+                    "lightcurve_stats": {
+                        "n_epochs_clean": 210,
+                        "n_paired_epochs": 205,
+                        "baseline_years": 10.3,
+                        "stetson_j_w1_w2": 4.20,
+                    },
+                }
+            ],
+        },
+    )
+    art.write_json(
+        run_id,
+        "CH24_26_LIKE/raw/legacy_dr10.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "best_tier": "euclid_dr1",
+                    "euclid_vis_det": True,
+                    "euclid_mer_count": 2,
+                    "euclid_mer_nearest_arcsec": 0.04,
+                    "euclid_mer_neighbor_within_1p5arcsec": True,
+                }
+            ],
+        },
+    )
+    art.write_json(
+        run_id,
+        "CH24_26_LIKE/raw/vetting.json",
+        {"status": "OK", "records": [{"simbad_otypes": ["EB?"]}]},
+    )
+
+    in_dir = tmp_path / "eb_in"
+    out_dir = tmp_path / "eb_out"
+    req = stage_plane_b_batch(
+        run_id=run_id,
+        candidates=[cand],
+        artifact_store=art,
+        input_dir=in_dir,
+        output_dir=out_dir,
+        calibration_ref=cal_ref,
+    )
+    cand_dir = in_dir / "CH24_26_LIKE"
+    var_doc = json.loads((cand_dir / VARIABILITY_FILE).read_text(encoding="utf-8"))
+    blend_doc = json.loads((cand_dir / BLEND_FILE).read_text(encoding="utf-8"))
+    assert var_doc["gaia_phot_variable_best_class"] == "ECL"
+    assert var_doc["gaia_phot_variable_score"] == pytest.approx(0.999992)
+    assert var_doc["varwise_is_eb"] is True
+    assert var_doc["varwise_class"] == "EW"
+    assert blend_doc["gaia_phot_variable_best_class"] == "ECL"
+    assert blend_doc["gaia_phot_variable_score"] == pytest.approx(0.999992)
+    assert blend_doc["varwise_is_eb"] is True
+    assert blend_doc["simbad_otype"] == "EB?"
+    assert blend_doc["euclid_mer_neighbor_within_1p5arcsec"] is True
+
+    packets, _ = execute_plane_b_batch(req, _FastInProcessSandboxRunner())
+    pkt = packets["CH24_26_LIKE"]
+    assert "variability:VAR_EB_NON_DUST" in pkt.flags
+    assert pkt.metrics["variability.variability_dust_claim_vetoed"] == pytest.approx(1.0)
+    assert "hotdog_blend_prior:SOFT_GAIA_EB_VARIABILITY" in pkt.flags
+    assert "hotdog_blend_prior:SOFT_SIMBAD_ACTIVE_OTYPE" in pkt.flags
+    assert "hotdog_blend_prior:EUCLID_NEIGHBOR_1P5ARCSEC" in pkt.flags
+    assert any(r.triggered_mimic for r in pkt.falsifier_results)

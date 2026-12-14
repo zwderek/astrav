@@ -114,12 +114,27 @@ def test_variability_raw_epochs_and_eb_non_dust_veto(tmp_path: Path) -> None:
     assert "VAR_EB_NON_DUST" in res.flags
     assert res.metrics["variability_dust_claim_vetoed"] == 1.0
 
-    # VarWISE EB class also triggers VAR_EB_NON_DUST.
+    # VarWISE EB class and Gaia DR4 best_class="ECL" both trigger VAR_EB_NON_DUST.
     eb_varwise = evaluate_variability(
         VariabilityPayload(stetson_j_w1_w2=0.2, n_epochs_clean=50, varwise_class="EB")
     )
     assert eb_varwise.variability_dust_claim_vetoed is True
     assert "VAR_EB_NON_DUST" in eb_varwise.flags
+
+    eb_gaia_ecl = evaluate_variability(
+        VariabilityPayload(
+            stetson_j_w1_w2=0.9,
+            n_epochs_clean=80,
+            baseline_years=10.0,
+            gaia_phot_variable_flag="VARIABLE",
+            gaia_phot_variable_best_class="ECL",
+            gaia_phot_variable_score=0.999992,
+            gaia_vari_eclipsing_binary=False,
+        )
+    )
+    assert eb_gaia_ecl.variability_dust_claim_vetoed is True
+    assert "VAR_EB_NON_DUST" in eb_gaia_ecl.flags
+    assert eb_gaia_ecl.metrics["gaia_phot_variable_score"] == pytest.approx(0.999992)
 
     # Insufficient epochs suppresses VAR_STETSON_J_P99.
     sparse = evaluate_variability(
@@ -133,3 +148,38 @@ def test_variability_raw_epochs_and_eb_non_dust_veto(tmp_path: Path) -> None:
     assert sparse.is_stetson_j_p99 is False
     assert "VAR_STETSON_J_P99" not in sparse.flags
     assert load_variability(tmp_path / "missing") is None
+
+
+def test_frozen_stetson_j_p99_precedence_over_discrete_sample_rank() -> None:
+    # N=249 discrete control samples where 3 tail samples sit above the candidate
+    # (rank 246/249 = 98.795% < 99.0%) while candidate exceeds frozen np.percentile p99.
+    samples = [0.001 * i for i in range(246)] + [0.32, 0.35, 0.40]
+    res = evaluate_variability(
+        VariabilityPayload(
+            stetson_j_w1_w2=0.305175,
+            n_epochs_clean=120,
+            baseline_years=10.2,
+            control_ref=VariabilityControlRef(
+                stetson_j_samples=samples,
+                stetson_j_p99=0.285516,
+            ),
+        )
+    )
+    assert res.stetson_j_pct is not None and res.stetson_j_pct < 99.0
+    assert res.is_stetson_j_p99 is True
+    assert "VAR_STETSON_J_P99" in res.flags
+
+    # Below frozen p99 stays False.
+    below = evaluate_variability(
+        VariabilityPayload(
+            stetson_j_w1_w2=0.280000,
+            n_epochs_clean=120,
+            baseline_years=10.2,
+            control_ref=VariabilityControlRef(
+                stetson_j_samples=samples,
+                stetson_j_p99=0.285516,
+            ),
+        )
+    )
+    assert below.is_stetson_j_p99 is False
+    assert "VAR_STETSON_J_P99" not in below.flags

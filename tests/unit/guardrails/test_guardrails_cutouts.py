@@ -429,3 +429,10 @@ def test_detect_optical_secondary_peaks_enforces_6arcsec_cap_and_5pct_ratio(tmp_
     fits_path = tmp_path / "custom_opt.fits.fz"
     fits.HDUList([fits.PrimaryHDU(), hdu]).writeto(fits_path, overwrite=True)
     assert infer_pixel_scale_arcsec("custom_opt", fits_path) == pytest.approx(0.10, rel=1e-6)
+    # FITS header scale takes precedence over scalar fallback_scale_arcsec.
+    assert infer_pixel_scale_arcsec(
+        "custom_opt", fits_path, fallback_scale_arcsec=0.50
+    ) == pytest.approx(0.10, rel=1e-6)
+    assert infer_pixel_scale_arcsec(
+        "custom_opt", None, fallback_scale_arcsec=0.50
+    ) == pytest.approx(0.50, rel=1e-6)
