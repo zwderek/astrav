@@ -172,15 +172,17 @@ def _parse_tap_json(payload: Any) -> tuple[list[dict[str, Any]], bool, bool]:
     return [], overflow, True
 
 
-def _parse_votable_xml(xml_text: str) -> tuple[list[dict[str, Any]], bool, bool]:
-    """Parse minimal VOTable XML into ``(rows, overflow_flag, error_flag)``."""
+def _parse_votable_xml(xml_text: str) -> tuple[list[dict[str, Any]], bool, bool, bool]:
+    """Parse minimal VOTable XML into ``(rows, overflow, error, unsupported_binary)``."""
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
-        return [], False, True
+        return [], False, True, False
 
     overflow = False
     has_error = False
+    has_binary = False
+    has_tabledata = False
     for elem in root.iter():
         tag = elem.tag.split("}")[-1]
         if tag == "INFO" and elem.attrib.get("name", "").upper() == "QUERY_STATUS":
@@ -189,8 +191,14 @@ def _parse_votable_xml(xml_text: str) -> tuple[list[dict[str, Any]], bool, bool]
                 overflow = True
             elif val == "ERROR":
                 has_error = True
+        elif tag in ("BINARY", "BINARY2"):
+            has_binary = True
+        elif tag == "TABLEDATA":
+            has_tabledata = True
     if has_error:
-        return [], overflow, True
+        return [], overflow, True, False
+    if has_binary and not has_tabledata:
+        return [], overflow, False, True
 
     field_names = [
         elem.attrib.get("name", f"col_{idx}")
@@ -205,7 +213,7 @@ def _parse_votable_xml(xml_text: str) -> tuple[list[dict[str, Any]], bool, bool]
             rows.append(dict(zip(field_names, vals, strict=False)))
         else:
             rows.append({f"col_{i}": v for i, v in enumerate(vals)})
-    return rows, overflow, False
+    return rows, overflow, False, False
 
 
 def parse_tabular_text(
@@ -216,6 +224,7 @@ def parse_tabular_text(
 ) -> tuple[FetchStatus, list[dict[str, Any]]]:
     """Parse JSON or VOTable XML text and enforce the ``row_count < maxrec`` guard."""
     stripped = text.strip()
+    unsupported_binary = False
     if "json" in content_type.lower() or stripped.startswith(("{", "[")):
         try:
             parsed = json.loads(stripped)
@@ -223,10 +232,13 @@ def parse_tabular_text(
             return FetchStatus.TIMEOUT_UNVERIFIED, []
         rows, overflow, has_error = _parse_tap_json(parsed)
     elif stripped.startswith("<"):
-        rows, overflow, has_error = _parse_votable_xml(stripped)
+        rows, overflow, has_error, unsupported_binary = _parse_votable_xml(stripped)
     else:
         return FetchStatus.TIMEOUT_UNVERIFIED, []
 
+    if unsupported_binary:
+        logger.warning("Rejected unparsed binary VOTable stream (<BINARY>/<BINARY2>)")
+        return FetchStatus.CLIENT_ERROR, []
     if has_error:
         return FetchStatus.TIMEOUT_UNVERIFIED, []
     if overflow or len(rows) >= maxrec:
@@ -269,18 +281,81 @@ def has_fits_magic(source: bytes | str | Path) -> bool:
     return False
 
 
-def _hdul_has_finite_pixels(hdul: fits.HDUList) -> bool:
+def _plane_has_zero_masked_core(plane: np.ndarray, *, core_radius_px: int = 2) -> bool:
+    """Return True when a 2-D image plane has an all-zero/non-finite central core box."""
+    if plane.ndim != 2:
+        return False
+    ny, nx = plane.shape
+    min_side = 2 * core_radius_px + 1
+    if ny < min_side or nx < min_side:
+        return False
+    cy = ny // 2
+    cx = nx // 2
+    core = plane[
+        cy - core_radius_px : cy + core_radius_px + 1,
+        cx - core_radius_px : cx + core_radius_px + 1,
+    ]
+    finite = np.isfinite(core)
+    return not bool(np.any(finite & (core != 0.0)))
+
+
+def _iter_2d_planes(arr: np.ndarray) -> list[np.ndarray]:
+    if arr.ndim < 2 or arr.size == 0:
+        return []
+    if arr.ndim == 2:
+        return [arr]
+    reshaped = arr.reshape((-1, arr.shape[-2], arr.shape[-1]))
+    return [reshaped[i] for i in range(reshaped.shape[0])]
+
+
+def _hdul_has_finite_pixels(
+    hdul: fits.HDUList,
+    *,
+    reject_zero_core: bool = True,
+    core_radius_px: int = 2,
+) -> bool:
     for hdu in hdul:
         if hdu.data is None:
             continue
         arr = np.asarray(hdu.data)
-        if arr.size > 0 and np.issubdtype(arr.dtype, np.number) and bool(np.isfinite(arr).any()):
+        if arr.size == 0 or not np.issubdtype(arr.dtype, np.number):
+            continue
+        finite = np.isfinite(arr)
+        if not bool(np.any(finite & (arr != 0.0))):
+            continue
+        if not reject_zero_core or arr.ndim < 2:
             return True
+        for plane in _iter_2d_planes(arr):
+            plane_finite = np.isfinite(plane)
+            if not bool(np.any(plane_finite & (plane != 0.0))):
+                continue
+            if not _plane_has_zero_masked_core(plane, core_radius_px=core_radius_px):
+                return True
     return False
 
 
-def fits_has_finite_pixels(source: bytes | str | Path) -> bool:
-    """Return True when a FITS file or buffer has valid FITS magic and at least one finite pixel."""
+def _hdul_has_zero_masked_core(hdul: fits.HDUList, *, core_radius_px: int = 2) -> bool:
+    saw_nonzero_plane = False
+    for hdu in hdul:
+        if hdu.data is None:
+            continue
+        arr = np.asarray(hdu.data)
+        if arr.size == 0 or arr.ndim < 2 or not np.issubdtype(arr.dtype, np.number):
+            continue
+        for plane in _iter_2d_planes(arr):
+            plane_finite = np.isfinite(plane)
+            if not bool(np.any(plane_finite & (plane != 0.0))):
+                continue
+            saw_nonzero_plane = True
+            if not _plane_has_zero_masked_core(plane, core_radius_px=core_radius_px):
+                return False
+    return saw_nonzero_plane
+
+
+def _open_fits_hdul_check(
+    source: bytes | str | Path,
+    predicate: Any,
+) -> bool:
     if isinstance(source, bytes):
         if not has_fits_magic(source):
             return False
@@ -294,7 +369,7 @@ def fits_has_finite_pixels(source: bytes | str | Path) -> bool:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", VerifyWarning)
                 with fits.open(BytesIO(raw), memmap=False) as hdul:
-                    return _hdul_has_finite_pixels(hdul)
+                    return bool(predicate(hdul))
         except Exception:
             return False
 
@@ -308,15 +383,44 @@ def fits_has_finite_pixels(source: bytes | str | Path) -> bool:
             warnings.simplefilter("ignore", VerifyWarning)
             if is_gzip:
                 with gzip.open(path, "rb") as gz, fits.open(gz, memmap=False) as hdul:
-                    return _hdul_has_finite_pixels(hdul)
+                    return bool(predicate(hdul))
             try:
                 with fits.open(path, memmap=True) as hdul:
-                    return _hdul_has_finite_pixels(hdul)
+                    return bool(predicate(hdul))
             except ValueError:
                 with fits.open(path, memmap=False) as hdul:
-                    return _hdul_has_finite_pixels(hdul)
+                    return bool(predicate(hdul))
     except Exception:
         return False
+
+
+def fits_has_zero_masked_core(
+    source: bytes | str | Path,
+    *,
+    core_radius_px: int = 2,
+) -> bool:
+    """Return True when a nonzero FITS image has a literal zero/non-finite central core."""
+    return _open_fits_hdul_check(
+        source,
+        lambda hdul: _hdul_has_zero_masked_core(hdul, core_radius_px=core_radius_px),
+    )
+
+
+def fits_has_finite_pixels(
+    source: bytes | str | Path,
+    *,
+    reject_zero_core: bool = True,
+    core_radius_px: int = 2,
+) -> bool:
+    """Return True when a FITS buffer has nonzero finite pixels and an unmasked central core."""
+    return _open_fits_hdul_check(
+        source,
+        lambda hdul: _hdul_has_finite_pixels(
+            hdul,
+            reject_zero_core=reject_zero_core,
+            core_radius_px=core_radius_px,
+        ),
+    )
 
 
 def _http_error_status(status_code: int, *, url: str | None = None) -> FetchStatus:
@@ -443,15 +547,17 @@ class HttpxArchiveClient:
             msg = f"Archive {type(exc).__name__} for {_safe_url_for_log(url)}"
             raise RetryableArchiveError(msg) from exc
 
-        # Keep the shared pooled AsyncClient cookie jar free of cross-host session cookies.
-        if resp.cookies:
-            for hop in (*resp.history, resp):
-                hop_host = hop.url.host
-                for cookie_name in hop.cookies:
-                    with contextlib.suppress(Exception):
-                        client.cookies.delete(cookie_name, domain=hop_host)
-                    with contextlib.suppress(Exception):
-                        client.cookies.delete(cookie_name)
+        # Keep the shared pooled AsyncClient cookie jar free of cross-host session cookies,
+        # clearing cookies set on intermediate redirect hops as well as the final response.
+        for hop in (*resp.history, resp):
+            if not hop.cookies:
+                continue
+            hop_host = hop.url.host
+            for cookie_name in list(hop.cookies):
+                with contextlib.suppress(Exception):
+                    client.cookies.delete(cookie_name, domain=hop_host)
+                with contextlib.suppress(Exception):
+                    client.cookies.delete(cookie_name)
 
         if resp.status_code in RETRYABLE_HTTP_STATUS_CODES:
             retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
@@ -529,7 +635,7 @@ class HttpxArchiveClient:
                 data={
                     "REQUEST": "doQuery",
                     "LANG": "ADQL",
-                    "FORMAT": "votable",
+                    "FORMAT": "votable/td",
                     "MAXREC": str(maxrec),
                     "QUERY": adql,
                 },
@@ -601,8 +707,8 @@ class HttpxArchiveClient:
         cookies: dict[str, str] | None = None,
         async_mode: bool = True,
         cleanup_job: bool = True,
-        poll_interval_s: float = 0.2,
-        max_polls: int = 120,
+        poll_interval_s: float = 0.5,
+        max_polls: int = 240,
     ) -> tuple[FetchStatus, list[dict[str, Any]]]:
         """Run a TAP ``TAP_UPLOAD`` query (UWS async with DELETE cleanup, or sync fallback)."""
         votable_bytes = (

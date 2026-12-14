@@ -13,10 +13,13 @@ from astrav.surveys.builtin.neowise import (
     ALLWISE_SELCOLS,
     IRSA_GATOR_ENDPOINT,
     NEOWISE_TAP_ENDPOINT,
+    VIZIER_HARVARD_VOTABLE_ENDPOINT,
     NeowiseSurveyPlugin,
     compute_neowise_lightcurve_stats,
     compute_stetson_j,
+    compute_unwise_centroid_shift,
     evaluate_comotion_gate,
+    propagate_candidate_to_epoch,
 )
 from astrav.surveys.client import SurveyClient
 from astrav.surveys.http_archive import HttpxArchiveClient
@@ -169,8 +172,46 @@ async def test_neowise_gator_concurrent_and_skips_catwise_when_slow(tmp_path: Pa
             return httpx.Response(200, text=allwise_xml, headers={"content-type": "text/xml"})
         return httpx.Response(200, text=neo_xml, headers={"content-type": "text/xml"})
 
+    unwise_xml = _votable_xml(
+        [
+            "objID",
+            "RAW1deg",
+            "DEW1deg",
+            "RAW2deg",
+            "DEW2deg",
+            "XposW1",
+            "YposW1",
+            "XposW2",
+            "YposW2",
+            "e_XposW1",
+            "e_YposW1",
+            "e_XposW2",
+            "e_YposW2",
+        ],
+        [
+            [
+                "1811m350o0001",
+                181.140867,
+                -35.063555,
+                181.140870,
+                -35.063552,
+                500.0,
+                500.0,
+                500.005,
+                500.004,
+                0.005,
+                0.005,
+                0.008,
+                0.008,
+            ]
+        ],
+    )
+
     with respx.mock(assert_all_called=True) as router:
         route = router.get(IRSA_GATOR_ENDPOINT).mock(side_effect=_gator_dispatch)
+        router.get(VIZIER_HARVARD_VOTABLE_ENDPOINT).mock(
+            return_value=httpx.Response(200, text=unwise_xml, headers={"content-type": "text/xml"})
+        )
         async with httpx.AsyncClient() as http:
             client = SurveyClient(
                 archive_client=HttpxArchiveClient(http),
@@ -181,6 +222,11 @@ async def test_neowise_gator_concurrent_and_skips_catwise_when_slow(tmp_path: Pa
     assert route.call_count == 3
     assert payload.status == FetchStatus.OK
     rec = payload.records[0]
+    assert rec["unwise_status"] == "OK"
+    assert rec["unwise_w2_minus_w1_arcsec"] is not None
+    assert rec["unwise_w2_minus_w1_arcsec"] < 0.05
+    assert len(rec["epochs"]) == 6
+    assert set(rec["epochs"][0]) == {"mjd", "w1_mag", "w1_err", "w2_mag", "w2_err"}
     assert rec["cc_flags"] == "0000"
     assert rec["moon_lev"] == "0000"
     assert rec["j_m_2mass"] == pytest.approx(14.50)
@@ -258,6 +304,13 @@ async def test_neowise_tap_mode_and_bright_high_pm_catwise_comotion(tmp_path: Pa
 
     with respx.mock(assert_all_called=True) as router:
         route = router.post(NEOWISE_TAP_ENDPOINT).mock(side_effect=_tap_dispatch)
+        router.get(VIZIER_HARVARD_VOTABLE_ENDPOINT).mock(
+            return_value=httpx.Response(
+                200,
+                text=_votable_xml(["objID"], []),
+                headers={"content-type": "text/xml"},
+            )
+        )
         async with httpx.AsyncClient() as http:
             client = SurveyClient(
                 archive_client=HttpxArchiveClient(http),
@@ -311,6 +364,13 @@ async def test_neowise_default_maxrec_10000_and_truncated_stats_suppressed(tmp_p
 
     with respx.mock(assert_all_called=True) as router:
         router.get(IRSA_GATOR_ENDPOINT).mock(side_effect=_dispatch)
+        router.get(VIZIER_HARVARD_VOTABLE_ENDPOINT).mock(
+            return_value=httpx.Response(
+                200,
+                text=_votable_xml(["objID"], []),
+                headers={"content-type": "text/xml"},
+            )
+        )
         async with httpx.AsyncClient() as http:
             client = SurveyClient(
                 archive_client=HttpxArchiveClient(http),
@@ -326,3 +386,107 @@ async def test_neowise_default_maxrec_10000_and_truncated_stats_suppressed(tmp_p
     assert rec["w1_slope_mag_yr"] is None
     assert rec["w2_slope_mag_yr"] is None
     assert rec["stetson_j_w1_w2"] is None
+    assert rec["epochs"] == []
+
+
+@pytest.mark.unit
+def test_neowise_quality_flags_and_5sigma_mad_clipping_reject_spikes() -> None:
+    """Quality flags and 5-sigma MAD clipping suppress 5-mag spikes and preserve clean epochs."""
+    rows: list[dict[str, object]] = [
+        {
+            "mjd": 56700.0 + yr * 365.25,
+            "w1mpro": 13.50 + 0.002 * yr,
+            "w1sigmpro": 0.03,
+            "w2mpro": 13.45 + 0.003 * yr,
+            "w2sigmpro": 0.04,
+            "qual_frame": 10,
+            "qi_fact": 1.0,
+            "saa_sep": 25.0,
+            "moon_masked": "00",
+            "cc_flags": "0000",
+        }
+        for yr in (0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0)
+    ]
+    # Inject bad quality-flag rows that must be dropped before statistics.
+    rows.append({**rows[0], "mjd": 57000.0, "w2mpro": 8.0, "qi_fact": 0.5})
+    rows.append({**rows[0], "mjd": 57100.0, "w2mpro": 8.0, "saa_sep": 3.0})
+    rows.append({**rows[0], "mjd": 57200.0, "w2mpro": 8.0, "moon_masked": "01"})
+    rows.append({**rows[0], "mjd": 57300.0, "w2mpro": 8.0, "cc_flags": "h000"})
+    # Inject an unflagged 5.5-mag W2 spike at the end of baseline that 5-sigma MAD must clip.
+    rows.append({**rows[0], "mjd": 60300.0, "w1mpro": 13.52, "w2mpro": 7.95})
+
+    stats = compute_neowise_lightcurve_stats(rows)
+    assert stats["n_epochs_raw"] == 15
+    assert stats["n_epochs_clean"] == 11
+    assert stats["n_paired_epochs"] == 10
+    assert stats["n_band_outliers_clipped"] == 1
+    assert abs(float(stats["w2_slope_mag_yr"])) < 0.01
+    assert len(stats["epochs"]) == 11
+    # The clipped epoch kept clean W1 and nulled the spiked W2 measurement.
+    last_ep = stats["epochs"][-1]
+    assert last_ep["mjd"] == pytest.approx(60300.0)
+    assert last_ep["w1_mag"] == pytest.approx(13.52)
+    assert last_ep["w2_mag"] is None
+
+
+@pytest.mark.unit
+def test_unwise_epoch_propagation_and_chromatic_centroid_shift() -> None:
+    """unWISE chromatic shift cleanly separates a 0.24\" blend from an on-star 0.017\" EDD."""
+    cand_blend = CandidateRecord(
+        candidate_id="CH24_09",
+        ra_deg=282.9002426,
+        dec_deg=50.9845585,
+        epoch_jyear=2016.0,
+        pmra_mas_yr=3.206,
+        pmdec_mas_yr=4.034,
+    )
+    ra_14, dec_14 = propagate_candidate_to_epoch(cand_blend, target_epoch_jyear=2014.0)
+    blend_shift = compute_unwise_centroid_shift(
+        [
+            {
+                "objID": "2837p514o0007703",
+                "RAW1deg": 282.9002333,
+                "DEW1deg": 50.9845477,
+                "RAW2deg": 282.9002131,
+                "DEW2deg": 50.9844818,
+                "XposW1": 364.025,
+                "YposW1": 1692.274,
+                "XposW2": 363.939,
+                "YposW2": 1692.291,
+                "e_XposW1": 0.005,
+                "e_YposW1": 0.005,
+                "e_XposW2": 0.013,
+                "e_YposW2": 0.012,
+            }
+        ],
+        ref_ra_deg=ra_14,
+        ref_dec_deg=dec_14,
+    )
+    assert blend_shift["unwise_w1_offset_arcsec"] < 0.10
+    assert blend_shift["unwise_w2_offset_arcsec"] > 0.20
+    assert blend_shift["unwise_w2_minus_w1_arcsec"] == pytest.approx(0.2416, abs=0.005)
+    assert blend_shift["unwise_w2_minus_w1_sigma"] > 5.0
+
+    edd_shift = compute_unwise_centroid_shift(
+        [
+            {
+                "objID": "0912m197o0029011",
+                "RAW1deg": 91.3066612,
+                "DEW1deg": -19.2190361,
+                "RAW2deg": 91.3066662,
+                "DEW2deg": -19.2190351,
+                "XposW1": 1637.099,
+                "YposW1": 891.869,
+                "XposW2": 1637.100,
+                "YposW2": 891.863,
+                "e_XposW1": 0.001,
+                "e_YposW1": 0.001,
+                "e_XposW2": 0.001,
+                "e_YposW2": 0.001,
+            }
+        ],
+        ref_ra_deg=91.3066603,
+        ref_dec_deg=-19.2190109,
+    )
+    assert edd_shift["unwise_w2_minus_w1_arcsec"] < 0.03
+    assert edd_shift["unwise_w2_minus_w1_sigma"] < 2.0

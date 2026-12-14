@@ -542,3 +542,32 @@ async def test_gaia_dr4_batch_propagates_aux_query_timeout_and_truncation(tmp_pa
 
     assert res_trunc["CTRL_001"].status == FetchStatus.TRUNCATED_ABORT
     assert any("tap_truncated_abort" in w for w in res_trunc["CTRL_001"].warnings)
+
+
+@pytest.mark.unit
+def test_gaia_dr3_control_routes_through_dr3_neighbourhood() -> None:
+    """DR3-tagged CTRL_* candidates route through gaiadr4.dr3_neighbourhood, not direct DR4."""
+    plugin = GaiaDr4SurveyPlugin(auto_authenticate=False)
+    dr3_ctrl = CandidateRecord(
+        candidate_id="CTRL_001",
+        ra_deg=150.0,
+        dec_deg=-45.0,
+        source_catalog="gaia_dr3_control_500",
+        gaia_source_id=123456789012345678,
+    )
+    dr4_ctrl = CandidateRecord(
+        candidate_id="CTRL_002",
+        ra_deg=150.0,
+        dec_deg=-45.0,
+        source_catalog="gaia_dr4_control_200",
+        gaia_source_id=987654321098765432,
+    )
+    assert DR3_NEIGHBOURHOOD_TABLE in plugin.build_adql(dr3_ctrl)
+    assert DR3_NEIGHBOURHOOD_TABLE not in plugin.build_adql(dr4_ctrl)
+
+    # Verify default batching and polling defaults prevent 24 s UWS timeouts.
+    import inspect
+
+    sig = inspect.signature(plugin.fetch_batch)
+    assert sig.parameters["batch_size"].default == 50
+    assert sig.parameters["poll_interval_s"].default == pytest.approx(0.5)

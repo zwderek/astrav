@@ -1,4 +1,4 @@
-"""Built-in VLASS (CADC ObsCore/SODA), RACS (CASDA), and LoTSS radio cutout SurveyPlugin."""
+"""Built-in VLASS (CADC ObsCore/SODA), RACS (CDS hips2fits), and LoTSS radio cutout SurveyPlugin."""
 
 from __future__ import annotations
 
@@ -23,10 +23,12 @@ from astrav.surveys.moc_router import MocSurveyRouter
 CADC_TAP_ENDPOINT = "https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/argus/sync"
 CADC_DATALINK_ENDPOINT = "https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/caom2ops/datalink"
 CADC_SODA_ENDPOINT = "https://ws.cadc-ccda.hia-iha.nrc-cnrc.gc.ca/caom2ops/sync"
-CASDA_TAP_ENDPOINT = "https://casda.csiro.au/casda_vo_tools/tap/sync"
-CASDA_SODA_ENDPOINT = "https://casda.csiro.au/casda_data_access/soda/sync"
+CDS_HIPS2FITS_URL = "https://alasky.cds.unistra.fr/hips-image-services/hips2fits"
+RACS_LOW_I_HIPS = "CSIRO/P/RACS/low/I"
 LOTSS_CUTOUT_ENDPOINT = "https://lofar-surveys.org/dr2-cutout.fits"
 DEFAULT_RADIO_APERTURE_ARCSEC = 12.0
+DEFAULT_RADIO_ON_SOURCE_RADIUS_ARCSEC = 5.0
+DEFAULT_RACS_CUTOUT_SIZE_PX = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,32 +103,22 @@ def build_cadc_soda_url(
     return f"{CADC_SODA_ENDPOINT}?ID={encoded_id}&CIRCLE={circle}"
 
 
-def build_racs_discovery_adql(ra_deg: float, dec_deg: float, *, radius_arcsec: float = 30.0) -> str:
-    """Build CASDA ObsCore TAP query to locate RACS continuum FITS images."""
-    radius_deg = radius_arcsec / 3600.0
-    return (
-        "SELECT TOP 10 obs_publisher_did, obs_collection, access_url, t_min "
-        "FROM ivoa.obscore "
-        "WHERE obs_collection LIKE 'RACS%' "
-        "AND dataproduct_type = 'image' "
-        f"AND INTERSECTS(CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, {radius_deg:.6f}), "
-        "s_region) = 1 "
-        "ORDER BY t_min DESC"
-    )
-
-
-def build_casda_soda_url(
-    obs_publisher_did: str,
-    *,
+def build_racs_cutout_url(
     ra_deg: float,
     dec_deg: float,
+    *,
     radius_arcsec: float = 60.0,
+    size_px: int = DEFAULT_RACS_CUTOUT_SIZE_PX,
+    hips_id: str = RACS_LOW_I_HIPS,
 ) -> str:
-    """Build CASDA SODA cutout URL for a RACS ``obs_publisher_did``."""
-    radius_deg = radius_arcsec / 3600.0
-    encoded_id = quote(obs_publisher_did, safe="")
-    circle = quote(f"{ra_deg:.6f} {dec_deg:.6f} {radius_deg:.6f}", safe="")
-    return f"{CASDA_SODA_ENDPOINT}?ID={encoded_id}&CIRCLE={circle}"
+    """Build anonymous CDS ``hips2fits`` RACS-low Stokes-I FITS cutout URL (dec <= -40)."""
+    fov_deg = (2.0 * radius_arcsec) / 3600.0
+    encoded_hips = quote(hips_id, safe="")
+    return (
+        f"{CDS_HIPS2FITS_URL}?hips={encoded_hips}"
+        f"&ra={ra_deg:.6f}&dec={dec_deg:.6f}"
+        f"&fov={fov_deg:.6f}&width={size_px}&height={size_px}&format=fits"
+    )
 
 
 def build_lotss_cutout_url(
@@ -163,8 +155,24 @@ def measure_radio_cutout_snr(
     ra_deg: float,
     dec_deg: float,
     aperture_radius_arcsec: float = DEFAULT_RADIO_APERTURE_ARCSEC,
+    on_source_radius_arcsec: float = DEFAULT_RADIO_ON_SOURCE_RADIUS_ARCSEC,
 ) -> dict[str, Any]:
-    """Measure peak flux, robust off-source MAD RMS, and SNR within a 12-arcsec aperture."""
+    """Measure on-source (<= 5\") and 12\" peak flux, off-source (> 12\") MAD RMS, and SNR."""
+    eff_on_source = min(on_source_radius_arcsec, aperture_radius_arcsec)
+    empty_base: dict[str, Any] = {
+        "snr_computed": False,
+        "aperture_radius_arcsec": aperture_radius_arcsec,
+        "on_source_radius_arcsec": eff_on_source,
+        "peak_flux_jy": None,
+        "rms_jy": None,
+        "peak_snr": None,
+        "peak_offset_arcsec": None,
+        "peak_flux_5arcsec_jy": None,
+        "peak_snr_5arcsec": None,
+        "peak_offset_5arcsec": None,
+        "radio_detected_5sigma": False,
+        "radio_detected_5sigma_12arcsec": False,
+    }
     try:
         with fits.open(fits_path, memmap=True) as hdul:
             image: np.ndarray | None = None
@@ -177,28 +185,10 @@ def measure_radio_cutout_snr(
                         header = hdu.header
                         break
     except Exception as exc:
-        return {
-            "snr_computed": False,
-            "aperture_radius_arcsec": aperture_radius_arcsec,
-            "peak_flux_jy": None,
-            "rms_jy": None,
-            "peak_snr": None,
-            "peak_offset_arcsec": None,
-            "radio_detected_5sigma": False,
-            "error": f"fits_read_error:{type(exc).__name__}",
-        }
+        return {**empty_base, "error": f"fits_read_error:{type(exc).__name__}"}
 
     if image is None or header is None:
-        return {
-            "snr_computed": False,
-            "aperture_radius_arcsec": aperture_radius_arcsec,
-            "peak_flux_jy": None,
-            "rms_jy": None,
-            "peak_snr": None,
-            "peak_offset_arcsec": None,
-            "radio_detected_5sigma": False,
-            "error": "empty_fits_image",
-        }
+        return {**empty_base, "error": "empty_fits_image"}
 
     ny, nx = image.shape
     cx, cy = (nx - 1) / 2.0, (ny - 1) / 2.0
@@ -222,16 +212,7 @@ def measure_radio_cutout_snr(
     bg_mask = finite_mask & (dist_arcsec > aperture_radius_arcsec)
 
     if not np.any(ap_mask) or not np.any(bg_mask):
-        return {
-            "snr_computed": False,
-            "aperture_radius_arcsec": aperture_radius_arcsec,
-            "peak_flux_jy": None,
-            "rms_jy": None,
-            "peak_snr": None,
-            "peak_offset_arcsec": None,
-            "radio_detected_5sigma": False,
-            "error": "insufficient_finite_pixels",
-        }
+        return {**empty_base, "error": "insufficient_finite_pixels"}
 
     ap_indices = np.flatnonzero(ap_mask)
     ap_vals = image.ravel()[ap_indices]
@@ -248,15 +229,34 @@ def measure_radio_cutout_snr(
         rms = float(np.std(bg_vals))
 
     peak_snr = (peak_flux - bg_med) / rms if rms > 0.0 else None
+
+    on_mask = finite_mask & (dist_arcsec <= eff_on_source)
+    peak_flux_on: float | None = None
+    peak_offset_on: float | None = None
+    peak_snr_on: float | None = None
+    if np.any(on_mask):
+        on_indices = np.flatnonzero(on_mask)
+        on_vals = image.ravel()[on_indices]
+        best_on = int(np.argmax(on_vals))
+        on_idx = int(on_indices[best_on])
+        peak_flux_on = float(on_vals[best_on])
+        peak_offset_on = float(dist_arcsec.ravel()[on_idx])
+        peak_snr_on = (peak_flux_on - bg_med) / rms if rms > 0.0 else None
+
     return {
         "snr_computed": peak_snr is not None and math.isfinite(peak_snr),
         "aperture_radius_arcsec": aperture_radius_arcsec,
+        "on_source_radius_arcsec": eff_on_source,
         "peak_flux_jy": round(peak_flux, 8),
         "background_median_jy": round(bg_med, 8),
         "rms_jy": round(rms, 8),
         "peak_snr": round(float(peak_snr), 4) if peak_snr is not None else None,
         "peak_offset_arcsec": round(peak_offset, 4),
-        "radio_detected_5sigma": bool(peak_snr is not None and peak_snr >= 5.0),
+        "peak_flux_5arcsec_jy": round(peak_flux_on, 8) if peak_flux_on is not None else None,
+        "peak_snr_5arcsec": round(float(peak_snr_on), 4) if peak_snr_on is not None else None,
+        "peak_offset_5arcsec": round(peak_offset_on, 4) if peak_offset_on is not None else None,
+        "radio_detected_5sigma": bool(peak_snr_on is not None and peak_snr_on >= 5.0),
+        "radio_detected_5sigma_12arcsec": bool(peak_snr is not None and peak_snr >= 5.0),
     }
 
 
@@ -271,12 +271,14 @@ class RadioCutoutSurveyPlugin:
         *,
         radius_arcsec: float = 60.0,
         aperture_radius_arcsec: float = DEFAULT_RADIO_APERTURE_ARCSEC,
+        on_source_radius_arcsec: float = DEFAULT_RADIO_ON_SOURCE_RADIUS_ARCSEC,
         maxrec: int = 50,
         router: MocSurveyRouter | None = None,
         moc_dir: str | Path = "./data/mocs",
     ) -> None:
         self.radius_arcsec = radius_arcsec
         self.aperture_radius_arcsec = aperture_radius_arcsec
+        self.on_source_radius_arcsec = on_source_radius_arcsec
         self.maxrec = maxrec
         self.router = router or MocSurveyRouter.with_default_surveys(moc_dir=moc_dir)
 
@@ -395,6 +397,7 @@ class RadioCutoutSurveyPlugin:
                 ra_deg=ra,
                 dec_deg=dec,
                 aperture_radius_arcsec=self.aperture_radius_arcsec,
+                on_source_radius_arcsec=self.on_source_radius_arcsec,
             )
             if not metrics.get("snr_computed") or metrics.get("error"):
                 err_code = str(metrics.get("error") or "snr_not_computed")
@@ -531,74 +534,15 @@ class RadioCutoutSurveyPlugin:
         ra: float,
         dec: float,
     ) -> _RadioSurveyOutcome:
-        host = "casda.csiro.au"
-        disc = await self._query_tap_votable(
-            client,
-            "racs_casda_sia",
-            host,
-            CASDA_TAP_ENDPOINT,
-            build_racs_discovery_adql(ra, dec, radius_arcsec=self.radius_arcsec),
-            candidate_id=cid,
-        )
-        warns = list(disc.warnings)
-        if disc.status == FetchStatus.TRUNCATED_ABORT:
-            return _RadioSurveyOutcome(
-                name="racs",
-                info={"status": str(disc.status)},
-                warnings=warns,
-                truncated=True,
-                query_sha256=disc.query_sha256,
-            )
-        if disc.status == FetchStatus.TIMEOUT_UNVERIFIED:
-            return _RadioSurveyOutcome(
-                name="racs",
-                info={"status": str(disc.status)},
-                warnings=warns,
-                timed_out=True,
-                query_sha256=disc.query_sha256,
-            )
-        if disc.status == FetchStatus.CLIENT_ERROR:
-            return _RadioSurveyOutcome(
-                name="racs",
-                info={"status": str(disc.status)},
-                warnings=warns,
-                client_error=True,
-                query_sha256=disc.query_sha256,
-            )
-        if disc.status != FetchStatus.OK or not disc.records:
-            return _RadioSurveyOutcome(
-                name="racs",
-                info={"status": str(disc.status)},
-                warnings=warns,
-                query_sha256=disc.query_sha256,
-            )
-
-        pub_did = str(disc.records[0].get("obs_publisher_did") or "").strip()
-        access_url = str(disc.records[0].get("access_url") or "").strip()
-        cutout_url = (
-            build_casda_soda_url(pub_did, ra_deg=ra, dec_deg=dec, radius_arcsec=self.radius_arcsec)
-            if pub_did
-            else access_url
-        )
-        if not cutout_url:
-            return _RadioSurveyOutcome(
-                name="racs",
-                info={"status": str(FetchStatus.EMPTY_VERIFIED)},
-                warnings=warns,
-                query_sha256=disc.query_sha256,
-            )
-
         return await self._fetch_and_measure_cutout(
             client,
             survey_name="racs",
-            host=host,
-            url=cutout_url,
+            host="alasky.cds.unistra.fr",
+            url=build_racs_cutout_url(ra, dec, radius_arcsec=self.radius_arcsec),
             cid=cid,
             ra=ra,
             dec=dec,
-            extra_meta={"obs_publisher_did": pub_did},
-            base_warnings=warns,
-            query_sha=disc.query_sha256,
+            extra_meta={"hips_id": RACS_LOW_I_HIPS},
         )
 
     async def _run_lotss(
@@ -669,24 +613,45 @@ class RadioCutoutSurveyPlugin:
                         artifacts.setdefault("radio_fits", art_v)
 
         primary_survey: str | None = None
+        best_rank_snr: float | None = None
         best_snr: float | None = None
         best_peak_jy: float | None = None
         best_rms_jy: float | None = None
+        best_offset_arcsec: float | None = None
+        best_snr_5arcsec: float | None = None
+        best_peak_5arcsec_jy: float | None = None
+        best_offset_5arcsec: float | None = None
         any_5sigma = False
+        any_5sigma_12arcsec = False
         for name in surveys_succeeded:
             info = per_survey[name]
             snr_val = info.get("peak_snr")
+            snr_on = info.get("peak_snr_5arcsec")
+            rank_snr = snr_on if isinstance(snr_on, int | float) else snr_val
             if info.get("radio_detected_5sigma"):
                 any_5sigma = True
+            if info.get("radio_detected_5sigma_12arcsec"):
+                any_5sigma_12arcsec = True
             if primary_survey is None or (
-                isinstance(snr_val, int | float) and (best_snr is None or float(snr_val) > best_snr)
+                isinstance(rank_snr, int | float)
+                and (best_rank_snr is None or float(rank_snr) > best_rank_snr)
             ):
                 primary_survey = name
-                best_snr = float(snr_val) if isinstance(snr_val, int | float) else best_snr
+                best_rank_snr = (
+                    float(rank_snr) if isinstance(rank_snr, int | float) else best_rank_snr
+                )
+                best_snr = float(snr_val) if isinstance(snr_val, int | float) else None
                 pk = info.get("peak_flux_jy")
                 rm = info.get("rms_jy")
+                off = info.get("peak_offset_arcsec")
+                pk_on = info.get("peak_flux_5arcsec_jy")
+                off_on = info.get("peak_offset_5arcsec")
                 best_peak_jy = float(pk) if isinstance(pk, int | float) else None
                 best_rms_jy = float(rm) if isinstance(rm, int | float) else None
+                best_offset_arcsec = float(off) if isinstance(off, int | float) else None
+                best_snr_5arcsec = float(snr_on) if isinstance(snr_on, int | float) else None
+                best_peak_5arcsec_jy = float(pk_on) if isinstance(pk_on, int | float) else None
+                best_offset_5arcsec = float(off_on) if isinstance(off_on, int | float) else None
 
         if saw_truncated:
             status = FetchStatus.TRUNCATED_ABORT
@@ -704,10 +669,16 @@ class RadioCutoutSurveyPlugin:
             "surveys_attempted": surveys_attempted,
             "surveys_succeeded": surveys_succeeded,
             "aperture_radius_arcsec": self.aperture_radius_arcsec,
+            "on_source_radius_arcsec": self.on_source_radius_arcsec,
             "peak_flux_jy": best_peak_jy,
             "rms_jy": best_rms_jy,
             "peak_snr": best_snr,
+            "peak_offset_arcsec": best_offset_arcsec,
+            "peak_flux_5arcsec_jy": best_peak_5arcsec_jy,
+            "peak_snr_5arcsec": best_snr_5arcsec,
+            "peak_offset_5arcsec": best_offset_5arcsec,
             "radio_detected_5sigma": any_5sigma,
+            "radio_detected_5sigma_12arcsec": any_5sigma_12arcsec,
             "per_survey": per_survey,
         }
         return SurveyPayload(

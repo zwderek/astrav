@@ -529,11 +529,11 @@ def test_calibrated_blend_falsifier_cutout_integration(tmp_path: Path) -> None:
         + noise
     )
     write_fits_fz(tmp_path / "ls_dr10.fits.fz", np.rint(opt).astype(np.int32))
-    # Residual stamp with strong bipolar Tractor dipole exceeding p95 = 15.
+    # Residual stamp with strong off-core bipolar Tractor dipole (~2.1" = 8 px) exceeding p95 = 15.
     resid = (
         noise
-        + gaussian_image(49.5, 47.5, 140.0, background=0.0, side=96, sigma=1.4)
-        - gaussian_image(45.5, 47.5, 130.0, background=0.0, side=96, sigma=1.4)
+        + gaussian_image(55.5, 47.5, 140.0, background=0.0, side=96, sigma=1.4)
+        - gaussian_image(39.5, 47.5, 130.0, background=0.0, side=96, sigma=1.4)
     )
     write_fits_fz(tmp_path / "ls_dr10_resid.fits.fz", np.rint(resid).astype(np.int32))
 
@@ -542,6 +542,7 @@ def test_calibrated_blend_falsifier_cutout_integration(tmp_path: Path) -> None:
     assert out.triggered_mimic is False
     assert "SOFT_OPT_PEAK_IN_6AS" in out.flags
     assert "SOFT_RESID_DIPOLE_P95" in out.flags
+    assert out.metrics["residual_is_bipolar_dipole"] == 1.0
     assert 0.7 <= out.metrics["residual_dipole_ratio"] <= 1.2
 
 
@@ -630,3 +631,288 @@ def test_calibrated_eb_best_class_simbad_eb_query_euclid_neighbor_and_fits_pixsc
     assert "SOFT_OPT_PEAK_IN_6AS" in multi_out.flags
     assert multi_out.metrics["optical_secondary_peaks_in_6as"] == 1.0
     assert multi_out.metrics["optical_secondary_min_offset_arcsec"] == pytest.approx(3.5, abs=0.2)
+
+
+def test_calibrated_unwise_chromatic_blend_hard_and_soft_flags() -> None:
+    hard = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="ch24_09_like",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            unwise_w1_offset_arcsec=0.04,
+            unwise_w2_offset_arcsec=0.26,
+            unwise_w2_minus_w1_arcsec=0.22,
+            unwise_w2_minus_w1_sigma=5.4,
+            w3_minus_w4_mag=2.65,
+        )
+    )
+    assert hard.passed is False
+    assert hard.triggered_mimic is True
+    assert hard.flags == ["AUTO_MIMIC_UNWISE_CHROMATIC_BLEND"]
+    assert hard.metrics["unwise_w1_offset_arcsec"] == pytest.approx(0.04)
+    assert hard.metrics["unwise_w2_offset_arcsec"] == pytest.approx(0.26)
+    assert hard.metrics["unwise_w2_minus_w1_arcsec"] == pytest.approx(0.22)
+    assert hard.metrics["unwise_w2_minus_w1_sigma"] == pytest.approx(5.4)
+    assert hard.metrics["w3_minus_w4_mag"] == pytest.approx(2.65)
+
+    soft = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="marginal_shift",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            unwise_w2_minus_w1_arcsec=0.12,
+            unwise_w2_minus_w1_sigma=2.4,
+        )
+    )
+    assert soft.passed is True
+    assert soft.triggered_mimic is False
+    assert soft.flags == ["SOFT_UNWISE_CENTROID_SHIFT"]
+
+    soft_sub_3sigma = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="large_shift_low_sigma",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            unwise_w2_minus_w1_arcsec=0.18,
+            unwise_w2_minus_w1_sigma=2.5,
+        )
+    )
+    assert soft_sub_3sigma.passed is True
+    assert soft_sub_3sigma.triggered_mimic is False
+    assert soft_sub_3sigma.flags == ["SOFT_UNWISE_CENTROID_SHIFT"]
+
+    clean = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="clean_unwise",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            unwise_w2_minus_w1_arcsec=0.05,
+            unwise_w2_minus_w1_sigma=1.1,
+        )
+    )
+    assert clean.passed is True
+    assert clean.triggered_mimic is False
+    assert clean.flags == []
+
+
+def test_calibrated_class_ii_yso_and_xray_flags() -> None:
+    # CH24_33-like Class II YSO: L_IR/L* >= 0.10 + X-ray + SIMBAD EmLine*.
+    yso = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="ch24_33_like",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            xray_detected=True,
+            xray_det_like=42.5,
+            xray_lum_erg_s=2.45e30,
+            excess_l_ir_over_l_star=0.136,
+            simbad_otype="EmLine*",
+        )
+    )
+    assert yso.passed is False
+    assert yso.triggered_mimic is True
+    assert "AUTO_MIMIC_CLASS_II_YSO" in yso.flags
+    assert "SOFT_XRAY_ACTIVE_YSO" in yso.flags
+    assert "SOFT_OPTICALLY_THICK_DISK" in yso.flags
+    assert "SOFT_SIMBAD_ACTIVE_OTYPE" in yso.flags
+    assert yso.metrics["xray_detected"] == 1.0
+    assert yso.metrics["xray_det_like"] == pytest.approx(42.5)
+    assert yso.metrics["xray_lum_erg_s"] == pytest.approx(2.45e30)
+    assert yso.metrics["excess_l_ir_over_l_star"] == pytest.approx(0.136)
+
+    # SIMBAD emission/YSO otype + optically thick disk triggers hard veto even without X-ray.
+    simbad_yso = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="ttauri",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            xray_detected=False,
+            excess_l_ir_over_l_star=0.12,
+            simbad_otype="TT*",
+        )
+    )
+    assert simbad_yso.passed is False
+    assert simbad_yso.triggered_mimic is True
+    assert "AUTO_MIMIC_CLASS_II_YSO" in simbad_yso.flags
+    assert "SOFT_OPTICALLY_THICK_DISK" in simbad_yso.flags
+    assert "SOFT_XRAY_ACTIVE_YSO" not in simbad_yso.flags
+
+    # X-ray detected with low L_IR/L* (< 0.10) emits SOFT_XRAY_ACTIVE_YSO only (no hard veto).
+    xray_only = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="ch24_13_like",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            xray_detected=True,
+            excess_l_ir_over_l_star=0.02,
+        )
+    )
+    assert xray_only.passed is True
+    assert xray_only.triggered_mimic is False
+    assert xray_only.flags == ["SOFT_XRAY_ACTIVE_YSO"]
+
+    # Optically thick disk alone emits SOFT_OPTICALLY_THICK_DISK only (no hard veto).
+    thick_only = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="thick_disk",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            xray_detected=False,
+            excess_l_ir_over_l_star=0.15,
+            simbad_otype="Star",
+        )
+    )
+    assert thick_only.passed is True
+    assert thick_only.triggered_mimic is False
+    assert thick_only.flags == ["SOFT_OPTICALLY_THICK_DISK"]
+
+
+def test_calibrated_radio_5arcsec_radius_and_w4_undetected_cirrus_guard() -> None:
+    # On-source radio detection inside <= 5.0" triggers hard veto.
+    on_src_5as = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="radio_on_src",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            radio_peak_snr=6.1,
+            radio_peak_offset_arcsec=1.4,
+            radio_peak_snr_5arcsec=6.1,
+        )
+    )
+    assert on_src_5as.passed is False
+    assert on_src_5as.triggered_mimic is True
+    assert on_src_5as.flags == ["AUTO_MIMIC_RADIO_AGN"]
+    assert on_src_5as.metrics["radio_peak_offset_arcsec"] == pytest.approx(1.4)
+    assert on_src_5as.metrics["radio_peak_snr_5arcsec"] == pytest.approx(6.1)
+
+    on_src_offset = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="radio_on_src_off",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            radio_peak_snr=5.5,
+            radio_peak_offset_arcsec=4.8,
+        )
+    )
+    assert on_src_offset.triggered_mimic is True
+    assert on_src_offset.flags == ["AUTO_MIMIC_RADIO_AGN"]
+
+    # CH24_24-like offset radio source at 10.58" emits SOFT_RADIO_OFFSET_SOURCE, not hard veto.
+    offset_src = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="ch24_24_like",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            radio_peak_snr=12.4,
+            radio_peak_offset_arcsec=10.58,
+            radio_peak_snr_5arcsec=1.2,
+            radio_agn_detected=True,
+        )
+    )
+    assert offset_src.passed is True
+    assert offset_src.triggered_mimic is False
+    assert offset_src.flags == ["SOFT_RADIO_OFFSET_SOURCE"]
+
+    # Far offset > 12" emits neither hard veto nor offset soft flag.
+    far_src = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="radio_far",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            radio_peak_snr=15.0,
+            radio_peak_offset_arcsec=14.0,
+            radio_peak_snr_5arcsec=0.8,
+        )
+    )
+    assert far_src.passed is True
+    assert far_src.triggered_mimic is False
+    assert far_src.flags == []
+
+    # CH24_01 / CH24_19 guard: W4 undetected (ph_qual[3] in ('U', 'X')) disables W4 cirrus veto.
+    for qual in ("AAAU", "AAAX"):
+        w4_u = evaluate_blend_prior(
+            BlendInput(
+                candidate_id=f"w4_cirrus_{qual}",
+                excess_flux_mjy=5.0,
+                calibrated_veto_mode=True,
+                wise_w4_cirrus_var=12.0,
+                w3_excess_snr=1.0,
+                wise_ph_qual=qual,
+            )
+        )
+        assert w4_u.passed is True
+        assert w4_u.triggered_mimic is False
+        assert "AUTO_MIMIC_WISE_ARTIFACT" not in w4_u.flags
+
+    # Detected W4 with low W3 excess still triggers W4 cirrus hard veto.
+    w4_det = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="w4_cirrus_det",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            wise_w4_cirrus_var=12.0,
+            w3_excess_snr=1.0,
+            wise_ph_qual="AAAB",
+        )
+    )
+    assert w4_det.triggered_mimic is True
+    assert "AUTO_MIMIC_WISE_ARTIFACT" in w4_det.flags
+
+
+def test_calibrated_dipole_requires_bipolar_and_masks_saturated_cores(tmp_path: Path) -> None:
+    # Non-bipolar residual peak above p95 must NOT fire SOFT_RESID_DIPOLE_P95.
+    non_bipolar = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="crater_only",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            residual_dipole_ratio=0.05,
+            residual_peak_snr=120.0,
+            residual_is_bipolar_dipole=False,
+            residual_dipole_control_p95=15.0,
+        )
+    )
+    assert non_bipolar.passed is True
+    assert "SOFT_RESID_DIPOLE_P95" not in non_bipolar.flags
+    assert non_bipolar.metrics["residual_is_bipolar_dipole"] == 0.0
+
+    non_bipolar_pct = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="crater_pct",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            residual_dipole_ratio=0.8,
+            residual_dipole_pct=99.0,
+            residual_is_bipolar_dipole=False,
+        )
+    )
+    assert "SOFT_RESID_DIPOLE_P95" not in non_bipolar_pct.flags
+
+    # Cutout integration: central crater (r <= 1.5") and saturated optical ring (r = 1.75") masked.
+    cand = CandidateRecord(candidate_id="ch24_29_like", ra_deg=10.0, dec_deg=-20.0)
+    (tmp_path / "blend.json").write_text(
+        json.dumps(
+            {
+                "excess_flux_mjy": 5.0,
+                "calibrated_veto_mode": True,
+                "residual_dipole_control_p95": 15.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ix = np.arange(96)[None, :]
+    iy = np.arange(96)[:, None]
+    noise = (((7 * ix + 13 * iy) % 11) - 5).astype(np.float64)
+    # Saturated DECam optical stamp: zero-clipped center + ring peak at 1.75" (6.68 px).
+    opt = gaussian_image(47.5, 47.5, 4000.0, background=100.0, side=96, sigma=2.5) + noise
+    opt += gaussian_image(54.2, 47.5, 600.0, background=0.0, side=96, sigma=1.1)
+    opt[46:50, 46:50] = 0.0
+    write_fits_fz(tmp_path / "ls_dr10.fits.fz", np.rint(opt).astype(np.int32))
+    # Residual stamp with only a huge central saturation crater inside 1.5".
+    resid = noise - gaussian_image(47.5, 47.5, 5000.0, background=0.0, side=96, sigma=1.0)
+    write_fits_fz(tmp_path / "ls_dr10_resid.fits.fz", np.rint(resid).astype(np.int32))
+
+    out = HotDogBlendFalsifier().run(cand, tmp_path)
+    assert out.passed is True
+    assert "SOFT_OPT_PEAK_IN_6AS" not in out.flags
+    assert "SOFT_RESID_DIPOLE_P95" not in out.flags

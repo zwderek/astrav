@@ -387,3 +387,99 @@ def test_calibrated_sed_floor_hot_disk_2bb_and_soft_mimic_gating(tmp_path: Path)
     assert 200.0 <= pm_out.metrics["excess_only_t_dust_k"] <= 400.0
     assert 1.0e-4 < pm_out.metrics["l_ir_over_l_star"] < 0.2
     assert "COLOR_LOCUS_EXCESS" in pm_out.flags
+
+
+def test_calibrated_sed_physical_bounds_excess_gating_and_2bb_constraints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from astrav.guardrails import sed as sed_mod
+
+    # 1. Pure photosphere (dBIC < 10) in calibration_mode does NOT call fit_excess_only_dust.
+    called = False
+
+    def spy_fit_excess(*_args: object, **_kwargs: object) -> object:
+        nonlocal called
+        called = True
+        msg = "fit_excess_only_dust must not run when excess_required is False"
+        raise AssertionError(msg)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sed_mod, "fit_excess_only_dust", spy_fit_excess)
+        phot_out = fit_sed_grid_bic(
+            SedInput(
+                candidate_id="pure_phot_cal",
+                photometry=synthetic_photometry(5800.0, rel_err=0.02),
+                calibration_mode=True,
+            )
+        )
+    assert called is False
+    assert "EXCESS_REQUIRED" not in phot_out.flags
+    assert "SED_UNPHYSICAL_COLD_COLLAPSE" not in phot_out.flags
+    assert phot_out.metrics["excess_only_t_dust_k"] == 0.0
+    assert phot_out.metrics["l_ir_over_l_star"] == 0.0
+    assert phot_out.metrics["excess_only_l_ir_over_l_star"] == 0.0
+    assert phot_out.metrics["sed_physical_dust_valid"] == 0.0
+
+    # 2. Cold 50 K boundary collapse / L_IR/L* > 1.0 emits SED_UNPHYSICAL_COLD_COLLAPSE.
+    cold_pts = synthetic_photometry(5500.0, t_dust_k=50.0, w4_dust_mjy=50.0, rel_err=0.02)
+    cold_out = fit_sed_grid_bic(
+        SedInput(candidate_id="ch24_22_like", photometry=cold_pts, calibration_mode=True)
+    )
+    assert "EXCESS_REQUIRED" in cold_out.flags
+    assert "SED_UNPHYSICAL_COLD_COLLAPSE" in cold_out.flags
+    assert cold_out.metrics["sed_physical_dust_valid"] == 0.0
+    assert cold_out.passed is False
+
+    # 3. Valid physical 300 K dust excess sets sed_physical_dust_valid = 1.0 and passes.
+    valid_pts = synthetic_photometry(5200.0, t_dust_k=300.0, w4_dust_mjy=5.0, rel_err=0.02)
+    valid_out = fit_sed_grid_bic(
+        SedInput(candidate_id="valid_edd", photometry=valid_pts, calibration_mode=True)
+    )
+    assert valid_out.passed is True
+    assert valid_out.metrics["sed_physical_dust_valid"] == 1.0
+    assert "SED_UNPHYSICAL_COLD_COLLAPSE" not in valid_out.flags
+    assert valid_out.metrics["excess_only_l_ir_over_l_star"] == pytest.approx(
+        valid_out.metrics["l_ir_over_l_star"]
+    )
+
+    # 4. Star+2BB T_warm is capped at <= 1500 K and dummy warm component cannot mask HotDOG.
+    hot_pts = synthetic_photometry(5800.0, t_dust_k=1700.0, w4_dust_mjy=6.0, rel_err=0.02)
+    hot_comp = compare_sed_models(
+        SedInput(candidate_id="hot_cap", photometry=hot_pts, calibration_mode=True)
+    )
+    assert hot_comp.star_2bb.params["t_dust_warm_k"] <= 1500.0
+
+    # Single-temperature disk has one degenerate 2BB component (< 10% excess flux).
+    single_comp = compare_sed_models(
+        SedInput(candidate_id="single_disk", photometry=valid_pts, calibration_mode=True)
+    )
+    assert single_comp.star_2bb.params["t_dust_warm_k"] <= 1500.0
+    assert single_comp.best_model == "Star+Disk"
+
+    # HotDOG continuum where Star+2BB has a dummy warm component (< 10% excess flux)
+    # cannot mask SOFT_SED_MIMIC_HOTDOG (CH24_09-like).
+    base_star = synthetic_photometry(5800.0, ks_mjy=25.0, rel_err=0.02)
+    lams = np.array([float(p["wavelength_um"]) for p in base_star], dtype=np.float64)
+    hd_excess = 30.0 * hotdog_shape(lams, alpha=2.2, lambda_c_um=3.2)
+    hd_pts = [
+        {
+            **p,
+            "flux_mjy": float(p["flux_mjy"]) + float(hd_excess[idx]),
+            "flux_err_mjy": 0.005 * (float(p["flux_mjy"]) + float(hd_excess[idx])) + 0.001,
+        }
+        for idx, p in enumerate(base_star)
+    ]
+    hd_out = fit_sed_grid_bic(
+        SedInput(
+            candidate_id="ch24_09_hotdog",
+            photometry=hd_pts,
+            calibration_mode=True,
+            systematic_flux_floor=0.005,
+        )
+    )
+    assert hd_out.metrics["best_t_2bb_warm_k"] <= 1500.0
+    assert hd_out.metrics["star_2bb_valid_two_component"] == 0.0
+    assert hd_out.metrics["star_2bb_warm_flux_fraction"] < 0.10
+    assert "EXCESS_REQUIRED" in hd_out.flags
+    assert "SOFT_SED_MIMIC_HOTDOG" in hd_out.flags
+    assert hd_out.metrics["soft_sed_mimic_hotdog"] == 1.0

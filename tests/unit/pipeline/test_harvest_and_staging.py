@@ -975,6 +975,160 @@ def test_fail_closed_nan_euclid_guard_and_html_cutout_rejection(tmp_path: Path) 
     assert health["radio_cutout.lotss"]["CLIENT_ERROR"] == 1
 
 
+def test_legacy_zero_channel_drop_euclid_pc_pixscale_zero_core_reject_and_vhs_fallback(
+    tmp_path: Path,
+) -> None:
+    """Staging drops 100%-zero cube slices, extracts Euclid PC PIXSCALE, and allows 0.9\" VHS."""
+    run_id = "cutout_hygiene_run"
+    art = LocalArtifactStore(tmp_path / "runs")
+    blobs = tmp_path / "blobs"
+    blobs.mkdir(parents=True)
+
+    # 1. 4-channel Legacy DR10 cube where 3 channels are 100% zero and channel 0 has peak ~1000.
+    ch0 = _gaussian_2d(24, 900.0).astype(np.float32)
+    zero_ch = np.zeros((24, 24), dtype=np.float32)
+    cube_4ch = np.stack([ch0, zero_ch, zero_ch, zero_ch], axis=0)
+    cube_hdu = fits.PrimaryHDU(cube_4ch)
+    cube_hdu.header["CDELT1"] = -0.262 / 3600.0
+    cube_hdu.header["CDELT2"] = 0.262 / 3600.0
+    cube_fits = blobs / "legacy_4ch_zero.fits"
+    cube_hdu.writeto(cube_fits)
+
+    # 2. Euclid WCS.to_header()-style cutout: CDELT=1.0 with PC1_1/PC2_2 = 0.10"/px.
+    euclid_good = _gaussian_2d(32, 1200.0).astype(np.float32)
+    euc_good_hdu = fits.PrimaryHDU(euclid_good)
+    euc_good_hdu.header["CDELT1"] = 1.0
+    euc_good_hdu.header["CDELT2"] = 1.0
+    euc_good_hdu.header["PC1_1"] = -0.10 / 3600.0
+    euc_good_hdu.header["PC2_2"] = 0.10 / 3600.0
+    euc_good_fits = blobs / "euclid_pc_good.fits"
+    euc_good_hdu.writeto(euc_good_fits)
+
+    # 3. Euclid zero-masked-core cutout: finite outer field, central r <= 5 px literally 0.0.
+    euclid_zero_core = _gaussian_2d(32, 600.0).astype(np.float32)
+    yy, xx = np.indices((32, 32), dtype=np.float32)
+    euclid_zero_core[(xx - 15.5) ** 2 + (yy - 15.5) ** 2 <= 25.0] = 0.0
+    euc_zero_hdu = fits.PrimaryHDU(euclid_zero_core)
+    euc_zero_hdu.header["CDELT1"] = 1.0
+    euc_zero_hdu.header["CDELT2"] = 1.0
+    euc_zero_hdu.header["PC1_1"] = -0.10 / 3600.0
+    euc_zero_hdu.header["PC2_2"] = 0.10 / 3600.0
+    euc_zero_fits = blobs / "euclid_pc_zero_core.fits"
+    euc_zero_hdu.writeto(euc_zero_fits)
+
+    # 4. Valid VHS NIR cutout (0.34"/px, 0.90" seeing).
+    vhs_hdu = fits.PrimaryHDU(_gaussian_2d(24, 700.0).astype(np.float32))
+    vhs_hdu.header["PIXSCALE"] = 0.34
+    vhs_fits = blobs / "vhs_valid.fits"
+    vhs_hdu.writeto(vhs_fits)
+
+    c_euc_ok = CandidateRecord(candidate_id="C_EUCLID_OK", ra_deg=250.0, dec_deg=35.0)
+    c_euc_zero = CandidateRecord(candidate_id="C_EUCLID_ZERO_CORE", ra_deg=251.0, dec_deg=36.0)
+    c_bulge_vhs = CandidateRecord(candidate_id="C_BULGE_VHS", ra_deg=276.8, dec_deg=-37.8)
+
+    for cid, euc_path in (
+        ("C_EUCLID_OK", euc_good_fits),
+        ("C_EUCLID_ZERO_CORE", euc_zero_fits),
+    ):
+        art.write_json(
+            run_id,
+            f"{cid}/raw/gaia_dr4.json",
+            {
+                "status": "OK",
+                "records": [{"phot_g_mean_mag": 14.2, "bp_rp": 0.85, "parallax": 1.5}],
+            },
+        )
+        art.write_json(
+            run_id,
+            f"{cid}/raw/neowise.json",
+            {"status": "OK", "records": [{"w1mpro": 12.6, "w2mpro": 12.5, "ph_qual": "AAUU"}]},
+        )
+        art.write_json(
+            run_id,
+            f"{cid}/raw/legacy_dr10.json",
+            {
+                "status": "OK",
+                "records": [
+                    {
+                        "best_tier": "euclid_dr1",
+                        "deblending_resolution_arcsec": 0.16,
+                        "optical_tier": "legacy_dr10",
+                        "tier_statuses": {"euclid_dr1": "OK", "legacy_dr10": "OK"},
+                    }
+                ],
+                "artifacts": {
+                    "euclid_fits": str(euc_path),
+                    "optical_fits": str(cube_fits),
+                },
+            },
+        )
+
+    art.write_json(
+        run_id,
+        "C_BULGE_VHS/raw/gaia_dr4.json",
+        {"status": "OK", "records": [{"phot_g_mean_mag": 14.9, "bp_rp": 1.1, "parallax": 1.0}]},
+    )
+    art.write_json(
+        run_id,
+        "C_BULGE_VHS/raw/neowise.json",
+        {"status": "OK", "records": [{"w1mpro": 12.2, "w2mpro": 12.0, "ph_qual": "AAUU"}]},
+    )
+    art.write_json(
+        run_id,
+        "C_BULGE_VHS/raw/legacy_dr10.json",
+        {
+            "status": "TIMEOUT_UNVERIFIED",
+            "records": [
+                {
+                    "best_tier": "vhs_ukidss",
+                    "deblending_resolution_arcsec": 0.90,
+                    "nir_tier": "vhs",
+                    "tier_statuses": {
+                        "legacy_dr10": "TIMEOUT_UNVERIFIED",
+                        "vhs_ukidss": "OK",
+                    },
+                }
+            ],
+            "artifacts": {"nir_fits": str(vhs_fits)},
+        },
+    )
+
+    in_dir = tmp_path / "runs" / run_id / "sandbox_in"
+    out_dir = tmp_path / "runs" / run_id / "sandbox_out"
+    stage_plane_b_batch(
+        run_id=run_id,
+        candidates=[c_euc_ok, c_euc_zero, c_bulge_vhs],
+        artifact_store=art,
+        input_dir=in_dir,
+        output_dir=out_dir,
+    )
+
+    # 1. Zero channels dropped before nanmean -> peak matches channel 0 (not diluted by 4x).
+    staged_opt = load_cutout(in_dir / "C_EUCLID_OK" / "ls_dr10.fits.fz")
+    assert float(np.nanmax(staged_opt)) == pytest.approx(float(np.nanmax(ch0)), rel=1e-3)
+
+    # 2. Valid Euclid cutout writes PIXSCALE=0.10 from PC1_1/PC2_2 and keeps 0.16" resolution.
+    with fits.open(in_dir / "C_EUCLID_OK" / "euclid_vis.fits.fz") as hdul:
+        assert hdul[1].header["PIXSCALE"] == pytest.approx(0.10, rel=1e-3)
+    blend_ok = json.loads((in_dir / "C_EUCLID_OK" / BLEND_FILE).read_text(encoding="utf-8"))
+    assert blend_ok["deblending_resolution_arcsec"] == pytest.approx(0.16)
+
+    # 3. Zero-masked-core Euclid cutout is rejected and falls back to Legacy DR10 1.10".
+    assert not (in_dir / "C_EUCLID_ZERO_CORE" / "euclid_vis.fits.fz").exists()
+    blend_zero = json.loads(
+        (in_dir / "C_EUCLID_ZERO_CORE" / BLEND_FILE).read_text(encoding="utf-8")
+    )
+    assert blend_zero["deblending_resolution_arcsec"] == pytest.approx(1.10)
+
+    # 4. Bulge hole with valid VHS NIR resolves 0.90" while keeping optical_deblending UNVERIFIED.
+    assert (in_dir / "C_BULGE_VHS" / "vhs_nir.fits.fz").is_file()
+    blend_vhs = json.loads((in_dir / "C_BULGE_VHS" / BLEND_FILE).read_text(encoding="utf-8"))
+    assert blend_vhs["deblending_resolution_arcsec"] == pytest.approx(0.90)
+    cov_vhs = json.loads((in_dir / "C_BULGE_VHS" / COVERAGE_FILE).read_text(encoding="utf-8"))
+    assert cov_vhs["modalities"]["optical_deblending"] == "UNVERIFIED"
+    assert cov_vhs["all_required_vetoes_executed"] is False
+
+
 @pytest.mark.asyncio
 async def test_fail_closed_verdicts_client_error_and_sub_source_health(tmp_path: Path) -> None:
     """``NullDeterministicRunner`` and ``CandidatePipeline`` enforce fail-closed verdicts."""

@@ -86,7 +86,9 @@ def _merge_fetch_status(primary: FetchStatus, secondary: FetchStatus) -> FetchSt
 
 def _is_direct_dr4_candidate(candidate: CandidateRecord) -> bool:
     catalog = candidate.source_catalog.lower()
-    return "dr4" in catalog or candidate.candidate_id.startswith("CTRL_")
+    if "dr3" in catalog:
+        return False
+    return "dr4" in catalog
 
 
 def _rank_dr3_matches(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -854,10 +856,10 @@ class GaiaDr4SurveyPlugin:
         candidates: Sequence[CandidateRecord],
         client: SurveyClient,
         *,
-        batch_size: int = 200,
+        batch_size: int = 50,
         async_mode: bool = True,
         cleanup_job: bool = True,
-        poll_interval_s: float = 0.2,
+        poll_interval_s: float = 0.5,
     ) -> dict[str, SurveyPayload]:
         """Resolve a batch via DR3 ``TAP_UPLOAD``, PK ``gaia_source``, NSS, and neighbors."""
         if batch_size < 1:

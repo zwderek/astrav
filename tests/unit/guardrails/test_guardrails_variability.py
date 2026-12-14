@@ -16,6 +16,7 @@ from astrav.guardrails.variability import (
     empirical_percentile_rank,
     evaluate_variability,
     load_variability,
+    mad_clip_mask,
 )
 
 pytestmark = pytest.mark.unit
@@ -183,3 +184,57 @@ def test_frozen_stetson_j_p99_precedence_over_discrete_sample_rank() -> None:
     )
     assert below.is_stetson_j_p99 is False
     assert "VAR_STETSON_J_P99" not in below.flags
+
+
+def test_mad_clipping_rejects_cosmic_ray_spikes_and_preserves_trends() -> None:
+    # 40 epochs over ~10 yr with true +0.005 mag/yr drift plus one unflagged 6.0 mag spike.
+    mjds = [56700.0 + i * 91.3125 for i in range(40)]
+    w1_mags = [11.0 + 0.005 * (i * 0.25) for i in range(40)]
+    w2_mags = [10.8 + 0.005 * (i * 0.25) for i in range(40)]
+    errs = [0.02] * 40
+    w2_spiked = list(w2_mags)
+    w2_spiked[-1] += 6.0
+
+    # Without MAD clipping, the 6 mag spike severely corrupts the linear slope (~18x inflation).
+    unclipped_slope = compute_linear_slope_mag_yr(mjds, w2_spiked, errs, mad_clip_sigma=None)
+    assert unclipped_slope is not None and abs(unclipped_slope) > 0.08
+
+    # Default 5-sigma MAD clipping rejects the cosmic-ray spike and recovers +0.005 mag/yr.
+    clipped_slope = compute_linear_slope_mag_yr(mjds, w2_spiked, errs)
+    assert clipped_slope == pytest.approx(0.005, abs=1e-6)
+
+    # Stetson J also rejects simultaneous cosmic-ray spikes cleanly.
+    w1_spiked = list(w1_mags)
+    w1_spiked[-1] += 6.0
+    sj_clean = compute_stetson_j(w1_mags[:-1], errs[:-1], w2_mags[:-1], errs[:-1])
+    sj_spiked = compute_stetson_j(w1_spiked, errs, w2_spiked, errs)
+    assert sj_clean is not None and sj_spiked == pytest.approx(sj_clean, rel=1e-6)
+
+    # evaluate_variability recomputes from MAD-clipped epochs even if stale summaries exist.
+    epochs = [
+        VariabilityEpoch(
+            mjd=mjds[i],
+            w1_mag=w1_mags[i],
+            w1_err=errs[i],
+            w2_mag=w2_spiked[i],
+            w2_err=errs[i],
+        )
+        for i in range(40)
+    ]
+    res = evaluate_variability(
+        VariabilityPayload(
+            stetson_j_w1_w2=9.5,
+            w2_slope_mag_yr=-0.269,
+            epochs=epochs,
+        )
+    )
+    assert res.n_epochs_clipped == 1
+    assert res.n_paired_epochs == 39
+    assert res.w1_slope_mag_yr == pytest.approx(0.005, abs=1e-6)
+    assert res.w2_slope_mag_yr == pytest.approx(0.005, abs=1e-6)
+    assert res.metrics["n_epochs_clipped"] == 1.0
+    assert not any("sigma" in k or "slope_err" in k for k in res.metrics)
+
+    # Clean ramp has zero clipped points.
+    mask = mad_clip_mask(w1_mags, sigma=5.0, min_scale=0.02)
+    assert bool(mask.all()) is True

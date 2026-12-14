@@ -13,12 +13,15 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
+import numpy.typing as npt
 from pydantic import BaseModel, ConfigDict, Field
 
 from astrav.guardrails import VARIABILITY_FILE
 
 DAYS_PER_JULIAN_YEAR = 365.25
 DEFAULT_STETSON_J_P99_THRESHOLD = 0.50
+MAD_TO_SIGMA = 1.482602218505602
+DEFAULT_MAD_CLIP_SIGMA = 5.0
 _EB_CLASS_TOKENS: frozenset[str] = frozenset({"EB", "EA", "EW", "ECL", "ECLIPSING_BINARY"})
 
 
@@ -59,6 +62,7 @@ class VariabilityPayload(BaseModel):
     n_epochs_clean: int | None = Field(default=None, ge=0)
     n_paired_epochs: int | None = Field(default=None, ge=0)
     epochs: list[VariabilityEpoch] | None = None
+    mad_clip_sigma: float | None = Field(default=DEFAULT_MAD_CLIP_SIGMA, gt=0.0)
 
     stetson_j_pct: float | None = Field(default=None, ge=0.0, le=100.0)
     w1_slope_pct: float | None = Field(default=None, ge=0.0, le=100.0)
@@ -88,6 +92,7 @@ class VariabilityResult(BaseModel):
     baseline_years: float | None = None
     n_epochs_clean: int | None = None
     n_paired_epochs: int | None = None
+    n_epochs_clipped: int | None = None
     stetson_j_pct: float | None = None
     w1_slope_pct: float | None = None
     w2_slope_pct: float | None = None
@@ -99,11 +104,35 @@ class VariabilityResult(BaseModel):
     flags: list[str] = Field(default_factory=list)
 
 
+def mad_clip_mask(
+    values: Sequence[float] | npt.NDArray[np.float64],
+    *,
+    sigma: float = DEFAULT_MAD_CLIP_SIGMA,
+    min_scale: float = 0.0,
+) -> npt.NDArray[np.bool_]:
+    """Return boolean mask keeping points within ``sigma`` MAD-scaled deviations of median."""
+    if not (math.isfinite(sigma) and sigma > 0.0):
+        msg = f"sigma must be finite and > 0, got {sigma!r}."
+        raise ValueError(msg)
+    if not (math.isfinite(min_scale) and min_scale >= 0.0):
+        msg = f"min_scale must be finite and >= 0, got {min_scale!r}."
+        raise ValueError(msg)
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size < 3:
+        return np.ones(arr.size, dtype=np.bool_)
+    med = float(np.median(arr))
+    mad_sigma = float(np.median(np.abs(arr - med)) * MAD_TO_SIGMA)
+    scale = max(mad_sigma, float(min_scale))
+    return np.asarray(np.abs(arr - med) <= float(sigma) * scale, dtype=np.bool_)
+
+
 def compute_stetson_j(
     w1_mags: Sequence[float],
     w1_errs: Sequence[float],
     w2_mags: Sequence[float],
     w2_errs: Sequence[float],
+    *,
+    mad_clip_sigma: float | None = DEFAULT_MAD_CLIP_SIGMA,
 ) -> float | None:
     """Compute correlated Stetson J across simultaneous W1 and W2 epochs."""
     paired = [
@@ -125,6 +154,17 @@ def compute_stetson_j(
     e1_arr = np.array([p[1] for p in paired], dtype=np.float64)
     m2_arr = np.array([p[2] for p in paired], dtype=np.float64)
     e2_arr = np.array([p[3] for p in paired], dtype=np.float64)
+    if mad_clip_sigma is not None and n >= 3:
+        keep_w1 = mad_clip_mask(m1_arr, sigma=mad_clip_sigma, min_scale=float(np.median(e1_arr)))
+        keep_w2 = mad_clip_mask(m2_arr, sigma=mad_clip_sigma, min_scale=float(np.median(e2_arr)))
+        keep = keep_w1 & keep_w2
+        m1_arr = m1_arr[keep]
+        e1_arr = e1_arr[keep]
+        m2_arr = m2_arr[keep]
+        e2_arr = e2_arr[keep]
+        n = int(m1_arr.size)
+        if n < 2:
+            return None
     w1 = 1.0 / (e1_arr * e1_arr)
     w2 = 1.0 / (e2_arr * e2_arr)
     mu1 = float(np.sum(w1 * m1_arr) / np.sum(w1))
@@ -140,6 +180,8 @@ def compute_linear_slope_mag_yr(
     mjds: Sequence[float],
     mags: Sequence[float],
     errs: Sequence[float],
+    *,
+    mad_clip_sigma: float | None = DEFAULT_MAD_CLIP_SIGMA,
 ) -> float | None:
     """Compute weighted linear drift rate [mag/yr] (without formal per-epoch slope sigma)."""
     pts = [
@@ -152,6 +194,13 @@ def compute_linear_slope_mag_yr(
     t_arr = np.array([p[0] for p in pts], dtype=np.float64)
     m_arr = np.array([p[1] for p in pts], dtype=np.float64)
     e_arr = np.array([p[2] for p in pts], dtype=np.float64)
+    if mad_clip_sigma is not None and m_arr.size >= 3:
+        keep = mad_clip_mask(m_arr, sigma=mad_clip_sigma, min_scale=float(np.median(e_arr)))
+        t_arr = t_arr[keep]
+        m_arr = m_arr[keep]
+        e_arr = e_arr[keep]
+        if m_arr.size < 2:
+            return None
     w = 1.0 / (e_arr * e_arr)
     w_sum = float(np.sum(w))
     t_yr = (t_arr - float(np.mean(t_arr))) / DAYS_PER_JULIAN_YEAR
@@ -197,61 +246,103 @@ def evaluate_variability(payload: VariabilityPayload) -> VariabilityResult:
     baseline_years = payload.baseline_years
     n_epochs = payload.n_epochs_clean
     n_paired = payload.n_paired_epochs
+    n_clipped: int | None = None
 
     if payload.epochs:
-        all_mjds: list[float] = []
+        w1_idx: list[int] = []
         w1_t: list[float] = []
         w1_m: list[float] = []
         w1_e: list[float] = []
+        w2_idx: list[int] = []
         w2_t: list[float] = []
         w2_m: list[float] = []
         w2_e: list[float] = []
-        p_w1_m: list[float] = []
-        p_w1_e: list[float] = []
-        p_w2_m: list[float] = []
-        p_w2_e: list[float] = []
-        for ep in payload.epochs:
+        for idx, ep in enumerate(payload.epochs):
             has_w1 = ep.w1_mag is not None and ep.w1_err is not None
             has_w2 = ep.w2_mag is not None and ep.w2_err is not None
             if not (has_w1 or has_w2):
                 continue
-            all_mjds.append(ep.mjd)
             if has_w1 and ep.w1_mag is not None and ep.w1_err is not None:
+                w1_idx.append(idx)
                 w1_t.append(ep.mjd)
                 w1_m.append(ep.w1_mag)
                 w1_e.append(ep.w1_err)
             if has_w2 and ep.w2_mag is not None and ep.w2_err is not None:
+                w2_idx.append(idx)
                 w2_t.append(ep.mjd)
                 w2_m.append(ep.w2_mag)
                 w2_e.append(ep.w2_err)
-            if (
-                has_w1
-                and has_w2
-                and ep.w1_mag is not None
-                and ep.w1_err is not None
-                and ep.w2_mag is not None
-                and ep.w2_err is not None
-            ):
-                p_w1_m.append(ep.w1_mag)
-                p_w1_e.append(ep.w1_err)
-                p_w2_m.append(ep.w2_mag)
-                p_w2_e.append(ep.w2_err)
-        if n_epochs is None:
-            n_epochs = len(all_mjds)
-        if n_paired is None:
-            n_paired = len(p_w1_m)
-        if baseline_years is None:
-            baseline_years = (
-                float((max(all_mjds) - min(all_mjds)) / DAYS_PER_JULIAN_YEAR)
-                if len(all_mjds) >= 2
-                else 0.0
+
+        if payload.mad_clip_sigma is not None and len(w1_m) >= 3:
+            w1_keep = mad_clip_mask(
+                w1_m, sigma=payload.mad_clip_sigma, min_scale=float(np.median(w1_e))
             )
-        if stetson_j is None:
-            stetson_j = compute_stetson_j(p_w1_m, p_w1_e, p_w2_m, p_w2_e)
-        if w1_slope is None:
-            w1_slope = compute_linear_slope_mag_yr(w1_t, w1_m, w1_e)
-        if w2_slope is None:
-            w2_slope = compute_linear_slope_mag_yr(w2_t, w2_m, w2_e)
+        else:
+            w1_keep = np.ones(len(w1_m), dtype=np.bool_)
+        if payload.mad_clip_sigma is not None and len(w2_m) >= 3:
+            w2_keep = mad_clip_mask(
+                w2_m, sigma=payload.mad_clip_sigma, min_scale=float(np.median(w2_e))
+            )
+        else:
+            w2_keep = np.ones(len(w2_m), dtype=np.bool_)
+
+        kept_w1: dict[int, tuple[float, float, float]] = {}
+        clipped_indices: set[int] = set()
+        for idx_i, t_val, m_val, e_val, keep_flag in zip(
+            w1_idx, w1_t, w1_m, w1_e, w1_keep, strict=True
+        ):
+            if bool(keep_flag):
+                kept_w1[idx_i] = (t_val, m_val, e_val)
+            else:
+                clipped_indices.add(idx_i)
+
+        kept_w2: dict[int, tuple[float, float, float]] = {}
+        for idx_i, t_val, m_val, e_val, keep_flag in zip(
+            w2_idx, w2_t, w2_m, w2_e, w2_keep, strict=True
+        ):
+            if bool(keep_flag):
+                kept_w2[idx_i] = (t_val, m_val, e_val)
+            else:
+                clipped_indices.add(idx_i)
+
+        n_clipped = len(clipped_indices)
+        clean_w1_t = [v[0] for v in kept_w1.values()]
+        clean_w1_m = [v[1] for v in kept_w1.values()]
+        clean_w1_e = [v[2] for v in kept_w1.values()]
+        clean_w2_t = [v[0] for v in kept_w2.values()]
+        clean_w2_m = [v[1] for v in kept_w2.values()]
+        clean_w2_e = [v[2] for v in kept_w2.values()]
+
+        p_w1_m: list[float] = []
+        p_w1_e: list[float] = []
+        p_w2_m: list[float] = []
+        p_w2_e: list[float] = []
+        clean_mjds: list[float] = []
+        for idx in sorted(set(kept_w1) | set(kept_w2)):
+            if idx in kept_w1:
+                clean_mjds.append(kept_w1[idx][0])
+            else:
+                clean_mjds.append(kept_w2[idx][0])
+            if idx in kept_w1 and idx in kept_w2:
+                p_w1_m.append(kept_w1[idx][1])
+                p_w1_e.append(kept_w1[idx][2])
+                p_w2_m.append(kept_w2[idx][1])
+                p_w2_e.append(kept_w2[idx][2])
+
+        n_epochs = len(clean_mjds)
+        n_paired = len(p_w1_m)
+        baseline_years = (
+            float((max(clean_mjds) - min(clean_mjds)) / DAYS_PER_JULIAN_YEAR)
+            if len(clean_mjds) >= 2
+            else 0.0
+        )
+        stetson_j = compute_stetson_j(p_w1_m, p_w1_e, p_w2_m, p_w2_e, mad_clip_sigma=None)
+        w1_slope = compute_linear_slope_mag_yr(
+            clean_w1_t, clean_w1_m, clean_w1_e, mad_clip_sigma=None
+        )
+        w2_slope = compute_linear_slope_mag_yr(
+            clean_w2_t, clean_w2_m, clean_w2_e, mad_clip_sigma=None
+        )
 
     ref = payload.control_ref
     stetson_j_pct = payload.stetson_j_pct
@@ -310,6 +401,7 @@ def evaluate_variability(payload: VariabilityPayload) -> VariabilityResult:
         "baseline_years": baseline_years,
         "n_epochs_clean": n_epochs,
         "n_paired_epochs": n_paired,
+        "n_epochs_clipped": n_clipped,
         "stetson_j_pct": stetson_j_pct,
         "w1_slope_pct": w1_slope_pct,
         "w2_slope_pct": w2_slope_pct,
@@ -336,6 +428,7 @@ def evaluate_variability(payload: VariabilityPayload) -> VariabilityResult:
         baseline_years=baseline_years,
         n_epochs_clean=n_epochs,
         n_paired_epochs=n_paired,
+        n_epochs_clipped=n_clipped,
         stetson_j_pct=stetson_j_pct,
         w1_slope_pct=w1_slope_pct,
         w2_slope_pct=w2_slope_pct,
@@ -359,7 +452,9 @@ def load_variability(artifact_dir: Path) -> VariabilityPayload | None:
 
 __all__ = [
     "DAYS_PER_JULIAN_YEAR",
+    "DEFAULT_MAD_CLIP_SIGMA",
     "DEFAULT_STETSON_J_P99_THRESHOLD",
+    "MAD_TO_SIGMA",
     "VARIABILITY_FILE",
     "VariabilityControlRef",
     "VariabilityEpoch",
@@ -370,4 +465,5 @@ __all__ = [
     "empirical_percentile_rank",
     "evaluate_variability",
     "load_variability",
+    "mad_clip_mask",
 ]

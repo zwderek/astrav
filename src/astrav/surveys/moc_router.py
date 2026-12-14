@@ -13,8 +13,15 @@ from astropy.coordinates import Latitude, Longitude, SkyCoord
 from mocpy import MOC
 
 EUCLID_DR1_MOC_FILENAME = "euclid_dr1_foundation.moc.fits"
+LEGACY_DR10_MOC_FILENAME = "legacy_dr10.moc.fits"
+LEGACY_DR10_MOC_URL = (
+    "https://alasky.cds.unistra.fr/DESI-legacy-surveys/DR10/"
+    "CDS_P_DESI-Legacy-Surveys_DR10_color/Moc.fits"
+)
 LOTSS_DR2_MOC_FILENAME = "lotss_dr2.moc.fits"
 LOTSS_DR2_MOC_URL = "https://hips.astron.nl/ASTRON/P/lotss_dr2_high/Moc.fits"
+UKIDSS_LAS_MOC_FILENAME = "ukidss_las.moc.fits"
+UKIDSS_LAS_MOC_URL = "https://alasky.cds.unistra.fr/WFAU/wfau.roe.ac.uk_P_UKIDSS_LAS_K/Moc.fits"
 
 SkyMaskPredicate = Callable[[float, float, float, float], bool]
 
@@ -39,10 +46,10 @@ def healpix_nested_index(ra_deg: float, dec_deg: float, *, depth: int = 8) -> in
 
 
 def _legacy_dr10_mask(_ra: float, dec: float, _l: float, b: float) -> bool:
-    """DESI Legacy Imaging Surveys DR10 footprint (DECam South + BASS/MzLS North)."""
-    if dec <= 32.0 and abs(b) > 10.0:
+    """DESI Legacy Imaging Surveys DR10 offline fallback footprint (|b| > 17.5 deg)."""
+    if dec <= 32.0 and abs(b) > 17.5:
         return True
-    return 32.0 < dec <= 84.0 and b > 15.0
+    return 32.0 < dec <= 84.0 and b > 17.5
 
 
 def _decaps2_mask(_ra: float, dec: float, l_deg: float, b: float) -> bool:
@@ -99,6 +106,48 @@ DEFAULT_ANALYTIC_MASKS: dict[str, SkyMaskPredicate] = {
 }
 
 
+def load_legacy_dr10_moc(moc_dir: str | Path = "./data/mocs") -> MOC | None:
+    """Load cached official DESI Legacy Surveys DR10 MOC from disk if available."""
+    candidate = Path(moc_dir) / LEGACY_DR10_MOC_FILENAME
+    if candidate.exists():
+        try:
+            return _load_spatial_moc_fits(candidate)
+        except Exception:
+            return None
+    return None
+
+
+def ensure_legacy_dr10_moc(
+    moc_dir: str | Path = "./data/mocs",
+    *,
+    url: str = LEGACY_DR10_MOC_URL,
+    timeout_s: float = 30.0,
+) -> Path | None:
+    """Download and cache the official DESI Legacy DR10 MOC FITS file, returning None if offline."""
+    base = Path(moc_dir)
+    target = base / LEGACY_DR10_MOC_FILENAME
+    if target.exists():
+        try:
+            _load_spatial_moc_fits(target)
+            return target
+        except Exception:
+            target.unlink(missing_ok=True)
+    try:
+        with httpx.Client(timeout=timeout_s, follow_redirects=True) as client:
+            resp = client.get(url)
+        if resp.status_code != 200 or not resp.content.startswith(b"SIMPLE  ="):
+            return None
+        base.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(".fits.tmp")
+        tmp_path.write_bytes(resp.content)
+        spatial_moc = _load_spatial_moc_fits(tmp_path)
+        spatial_moc.save(str(tmp_path), format="fits", overwrite=True)
+        tmp_path.replace(target)
+        return target
+    except Exception:
+        return None
+
+
 def load_lotss_dr2_moc(moc_dir: str | Path = "./data/mocs") -> MOC | None:
     """Load cached official LOFAR LoTSS DR2 MOC from disk if available."""
     base = Path(moc_dir)
@@ -136,6 +185,61 @@ def ensure_lotss_dr2_moc(
         tmp_path = target.with_suffix(".fits.tmp")
         tmp_path.write_bytes(resp.content)
         MOC.from_fits(str(tmp_path))
+        tmp_path.replace(target)
+        return target
+    except Exception:
+        return None
+
+
+def _load_spatial_moc_fits(path: Path) -> MOC:
+    """Load a spatial FITS MOC, projecting space-time MOCs (STMOC) onto sky space if needed."""
+    try:
+        return MOC.from_fits(str(path))
+    except Exception:
+        from mocpy import STMOC
+
+        stmoc = STMOC.from_fits(str(path))
+        return stmoc.query_by_time(stmoc.min_time, stmoc.max_time)
+
+
+def load_ukidss_las_moc(moc_dir: str | Path = "./data/mocs") -> MOC | None:
+    """Load cached official UKIDSS LAS K MOC from disk if available."""
+    base = Path(moc_dir)
+    for filename in (UKIDSS_LAS_MOC_FILENAME, "ukidss_las_k.moc.fits"):
+        candidate = base / filename
+        if candidate.exists():
+            try:
+                return _load_spatial_moc_fits(candidate)
+            except Exception:
+                return None
+    return None
+
+
+def ensure_ukidss_las_moc(
+    moc_dir: str | Path = "./data/mocs",
+    *,
+    url: str = UKIDSS_LAS_MOC_URL,
+    timeout_s: float = 30.0,
+) -> Path | None:
+    """Download and cache the official UKIDSS LAS K MOC FITS file, returning None if offline."""
+    base = Path(moc_dir)
+    target = base / UKIDSS_LAS_MOC_FILENAME
+    if target.exists():
+        try:
+            _load_spatial_moc_fits(target)
+            return target
+        except Exception:
+            target.unlink(missing_ok=True)
+    try:
+        with httpx.Client(timeout=timeout_s, follow_redirects=True) as client:
+            resp = client.get(url)
+        if resp.status_code != 200 or not resp.content.startswith(b"SIMPLE  ="):
+            return None
+        base.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(".fits.tmp")
+        tmp_path.write_bytes(resp.content)
+        spatial_moc = _load_spatial_moc_fits(tmp_path)
+        spatial_moc.save(str(tmp_path), format="fits", overwrite=True)
         tmp_path.replace(target)
         return target
     except Exception:
@@ -243,10 +347,27 @@ class MocSurveyRouter:
             self.register_footprint("euclid_dr1_foundation", MOC.new_empty(max_depth=13))
 
         for name, predicate in DEFAULT_ANALYTIC_MASKS.items():
+            if name == "legacy_dr10":
+                legacy_moc = load_legacy_dr10_moc(base)
+                if legacy_moc is not None:
+                    self.register_footprint("legacy_dr10", legacy_moc)
+                    continue
             if name == "lotss":
                 lotss_moc = load_lotss_dr2_moc(base)
                 if lotss_moc is not None:
                     self.register_footprint("lotss", lotss_moc)
+                    continue
+            if name == "vhs_ukidss":
+                ukidss_moc = load_ukidss_las_moc(base)
+                if ukidss_moc is not None:
+                    self.register_mask(
+                        "vhs_ukidss",
+                        lambda ra, dec, _l, _b, _moc=ukidss_moc: (
+                            True
+                            if dec <= 0.0
+                            else bool(_moc.contains_lonlat(*coerce_sky_angles(ra, dec)))
+                        ),
+                    )
                     continue
             moc_file = base / f"{name}.moc.fits"
             if moc_file.exists():

@@ -300,6 +300,23 @@ async def test_http_4xx_maps_to_client_error_across_transports_and_fits_helpers(
     fits.PrimaryHDU(data=np.full((4, 4), np.nan, dtype=np.float32)).writeto(buf_nan)
     fits_nan_bytes = buf_nan.getvalue()
 
+    buf_zero = BytesIO()
+    fits.PrimaryHDU(data=np.zeros((16, 16), dtype=np.float32)).writeto(buf_zero)
+    fits_zero_bytes = buf_zero.getvalue()
+
+    zero_core_arr = np.ones((32, 32), dtype=np.float32) * 5.0
+    zero_core_arr[13:20, 13:20] = 0.0
+    buf_zero_core = BytesIO()
+    fits.PrimaryHDU(data=zero_core_arr).writeto(buf_zero_core)
+    fits_zero_core_bytes = buf_zero_core.getvalue()
+
+    # 3D Legacy cube with one empty zero channel and two valid channels must still pass.
+    cube_arr = np.ones((3, 16, 16), dtype=np.float32) * 2.0
+    cube_arr[0] = 0.0
+    buf_cube = BytesIO()
+    fits.PrimaryHDU(data=cube_arr).writeto(buf_cube)
+    fits_cube_bytes = buf_cube.getvalue()
+
     assert has_fits_magic(fits_ok_bytes) is True
     assert has_fits_magic(fits_gz_bytes) is True
     assert has_fits_magic(b"<!doctype html><html>error</html>") is False
@@ -307,6 +324,9 @@ async def test_http_4xx_maps_to_client_error_across_transports_and_fits_helpers(
     assert fits_has_finite_pixels(fits_ok_bytes) is True
     assert fits_has_finite_pixels(fits_gz_bytes) is True
     assert fits_has_finite_pixels(fits_nan_bytes) is False
+    assert fits_has_finite_pixels(fits_zero_bytes) is False
+    assert fits_has_finite_pixels(fits_zero_core_bytes) is False
+    assert fits_has_finite_pixels(fits_cube_bytes) is True
     assert fits_has_finite_pixels(b"<html>not fits</html>") is False
 
     # Scaled uint16 (BZERO/BSCALE) FITS on disk must pass memmap fallback cleanly.
@@ -602,3 +622,160 @@ async def test_pooled_http_client_does_not_leak_session_cookies_across_hosts(
     assert "JSESSIONID=gaia_secret_cookie" in gaia_cookie_hdr
     assert "gaia_secret_cookie" not in irsa_cookie_hdr
     assert irsa_cookie_hdr == ""
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redirect_cookie_cleared_unconditionally_and_votable_td_binary_rejected(
+    tmp_path: Path,
+) -> None:
+    """Redirect-hop cookies are cleared; unparsed BINARY VOTables return CLIENT_ERROR."""
+    start_url = "https://archive-a.example.org/start"
+    final_url = "https://archive-a.example.org/final"
+    other_url = "https://archive-b.example.org/data"
+    tap_url = "https://simbad.example.org/tap/sync"
+
+    binary_votable = (
+        '<VOTABLE version="1.3"><RESOURCE type="results">'
+        '<INFO name="QUERY_STATUS" value="OK"/>'
+        '<TABLE><FIELD name="main_id"/><DATA><BINARY2><STREAM>AAAA</STREAM></BINARY2></DATA>'
+        "</TABLE></RESOURCE></VOTABLE>"
+    )
+    td_votable = (
+        '<VOTABLE version="1.3"><RESOURCE type="results">'
+        '<INFO name="QUERY_STATUS" value="OK"/>'
+        '<TABLE><FIELD name="main_id"/><DATA><TABLEDATA><TR><TD>HD 1</TD></TR></TABLEDATA></DATA>'
+        "</TABLE></RESOURCE></VOTABLE>"
+    )
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get(start_url).mock(
+            return_value=httpx.Response(
+                302,
+                headers={
+                    "Location": final_url,
+                    "Set-Cookie": "REDIR_TOK=leak_me_not; Path=/",
+                },
+            )
+        )
+        router.get(final_url).mock(return_value=httpx.Response(200, json={"ok": True}))
+        other_route = router.get(other_url).mock(return_value=httpx.Response(200, json={"ok": 2}))
+        tap_route = router.post(tap_url).mock(
+            side_effect=[
+                httpx.Response(400, text="json unsupported"),
+                httpx.Response(200, text=td_votable, headers={"content-type": "text/xml"}),
+                httpx.Response(200, text=binary_votable, headers={"content-type": "text/xml"}),
+            ]
+        )
+
+        async with SurveyClient(cache_dir=tmp_path / "cache", max_retries=0) as client:
+            p1 = await client.fetch_json("a", "archive-a.example.org", start_url, candidate_id="c1")
+            p2 = await client.fetch_json("b", "archive-b.example.org", other_url, candidate_id="c2")
+            p_td = await client.query_tap(
+                "simbad", "simbad.example.org", tap_url, "SELECT 1", candidate_id="c3", maxrec=5
+            )
+            p_bin = await client.query_tap(
+                "simbad",
+                "simbad.example.org",
+                tap_url,
+                "SELECT 2",
+                candidate_id="c4",
+                maxrec=5,
+                tap_format="votable",
+            )
+
+    assert p1.status == FetchStatus.OK
+    assert p2.status == FetchStatus.OK
+    assert other_route.calls[0].request.headers.get("cookie", "") == ""
+    # HTTP 400 JSON fallback must request FORMAT=votable/td.
+    fallback_body = tap_route.calls[1].request.content.decode("utf-8", errors="replace")
+    assert "FORMAT=votable%2Ftd" in fallback_body or "FORMAT=votable/td" in fallback_body
+    assert p_td.status == FetchStatus.OK
+    assert p_td.records == [{"main_id": "HD 1"}]
+    # Unparsed BINARY2 VOTable must return CLIENT_ERROR, never silent EMPTY_VERIFIED.
+    assert p_bin.status == FetchStatus.CLIENT_ERROR
+    assert p_bin.records == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_retry_releases_semaphore_and_lease_during_sleep_and_atomic_cache_prune(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host semaphore and lease are released across retry sleeps; prune handles vanished files."""
+    active_leases = 0
+    max_leases_during_sleep = 0
+    sem_locked_during_sleep: list[bool] = []
+
+    class _TrackingLease:
+        def acquire(self, host: str, ttl_s: float = 30.0) -> Any:
+            from contextlib import asynccontextmanager
+
+            @asynccontextmanager
+            async def _ctx() -> Any:
+                nonlocal active_leases
+                active_leases += 1
+                try:
+                    yield f"lease:{host}:{ttl_s}"
+                finally:
+                    active_leases -= 1
+
+            return _ctx()
+
+    endpoint = "https://retry-host.example.org/tap/sync"
+    client: SurveyClient | None = None
+
+    async def _checking_sleep(_delay: float) -> None:
+        nonlocal max_leases_during_sleep
+        max_leases_during_sleep = max(max_leases_during_sleep, active_leases)
+        assert client is not None
+        sem_locked_during_sleep.append(client._host_semaphore("retry-host.example.org").locked())
+
+    monkeypatch.setattr(asyncio, "sleep", _checking_sleep)
+
+    with respx.mock(assert_all_called=True) as router:
+        router.post(endpoint).mock(
+            side_effect=[
+                httpx.Response(503, headers={"Retry-After": "1.0"}, text="busy"),
+                httpx.Response(200, json={"rows": [{"ok": 1}]}),
+            ]
+        )
+        async with (
+            httpx.AsyncClient() as http,
+            SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                rate_limit_lease=_TrackingLease(),
+                cache_dir=tmp_path / "atomic_cache",
+                max_concurrent_jobs_per_host=1,
+                max_retries=2,
+            ) as sc,
+        ):
+            client = sc
+            payload = await sc.query_tap(
+                "s",
+                "retry-host.example.org",
+                endpoint,
+                "SELECT 1",
+                candidate_id="c1",
+                maxrec=5,
+            )
+            # No leftover .tmp files after atomic os.replace cache write.
+            assert not list((tmp_path / "atomic_cache").glob("*.tmp"))
+
+            # Simulate concurrent deletion during prune_cache -> no FileNotFoundError.
+            vanished = tmp_path / "atomic_cache" / "vanished.bin"
+            vanished.write_bytes(b"x" * 200)
+            real_stat = Path.stat
+
+            def _flaky_stat(self: Path, *args: Any, **kwargs: Any) -> Any:
+                if self.name == "vanished.bin":
+                    raise FileNotFoundError(self)
+                return real_stat(self, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "stat", _flaky_stat)
+            sc.prune_cache(max_bytes=10)
+
+    assert payload.status == FetchStatus.OK
+    assert max_leases_during_sleep == 0
+    assert sem_locked_during_sleep == [False]
