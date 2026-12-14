@@ -36,6 +36,23 @@ FloatArray = npt.NDArray[np.float64]
 
 MAX_CUTOUT_SIDE_PX = 256
 DEFAULT_RESIDUAL_SEARCH_RADIUS_PX = 45.0
+DEFAULT_OPTICAL_OUTER_RADIUS_ARCSEC = 6.0
+DEFAULT_OPTICAL_MIN_FLUX_RATIO = 0.05
+DEFAULT_OPTICAL_PIXEL_SCALE_ARCSEC = 0.262
+DEFAULT_BAND_PIXEL_SCALE_ARCSEC: tuple[tuple[str, float], ...] = (
+    ("euclid_vis", 0.10),
+    ("euclid_ie", 0.10),
+    ("ls_dr10", 0.262),
+    ("legacy", 0.262),
+    ("decaps", 0.262),
+    ("panstarrs", 0.25),
+    ("ps1", 0.25),
+    ("vhs", 0.34),
+    ("ukidss", 0.40),
+    ("2mass", 1.0),
+    ("unwise", 2.75),
+    ("wise", 2.75),
+)
 MAX_CONTACT_SHEET_PX = 1024
 DEFAULT_CONTACT_SHEET_WIDTH_PX = 960
 DEFAULT_CONTACT_SHEET_HEIGHT_PX = 640
@@ -171,16 +188,88 @@ class OffSourceResidualResult(BaseModel):
     detections: list[ResidualDetection] = Field(default_factory=list)
 
 
-def _count_secondary_peaks(
+class ResidualDipoleMetrics(BaseModel):
+    """Bipolar PSF-subtraction dipole ratio and peak amplitude inside a radius."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    pos_peak: float = Field(ge=0.0)
+    neg_peak_abs: float = Field(ge=0.0)
+    dipole_ratio: float = Field(ge=0.0)
+    peak_amplitude: float = Field(ge=0.0)
+    peak_snr: float = Field(ge=0.0)
+    pos_peak_snr: float = Field(ge=0.0)
+    neg_peak_snr: float = Field(ge=0.0)
+    background_median: float
+    background_std: float = Field(ge=0.0)
+    radius_px: float = Field(gt=0.0)
+    pixel_scale_arcsec: float = Field(gt=0.0)
+    is_bipolar_dipole: bool
+
+
+class OpticalSecondaryPeakResult(BaseModel):
+    """Calibrated optical secondary-peak check capped to ``6.0\"`` and ``>= 5%`` flux ratio."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    n_peaks: int = Field(ge=0)
+    max_flux_ratio: float = Field(ge=0.0)
+    min_offset_arcsec: float | None = Field(default=None, ge=0.0)
+    max_peak_snr: float = Field(ge=0.0)
+    central_peak: float = Field(ge=0.0)
+    outer_radius_px: float = Field(gt=0.0)
+    pixel_scale_arcsec: float = Field(gt=0.0)
+
+
+def infer_pixel_scale_arcsec(band: str, path: Path | None = None) -> float:
+    """Return pixel scale [arcsec/px] from FITS WCS header or deterministic band defaults."""
+    if path is not None and path.is_file():
+        try:
+            with fits.open(path, memmap=True, decompress_in_memory=False) as hdul:
+                for hdu in hdul:
+                    hdr = getattr(hdu, "header", None)
+                    if hdr is None:
+                        continue
+                    for key in ("PIXSCALE", "SECPIX", "PIXSCAL1"):
+                        val = hdr.get(key)
+                        if isinstance(val, int | float) and math.isfinite(float(val)) and val > 0.0:
+                            return float(val)
+                    cd11 = hdr.get("CD1_1")
+                    cd12 = hdr.get("CD1_2", 0.0)
+                    if isinstance(cd11, int | float) and isinstance(cd12, int | float):
+                        scale_deg = math.hypot(float(cd11), float(cd12))
+                        if math.isfinite(scale_deg) and scale_deg > 0.0:
+                            return scale_deg * 3600.0
+                    cdelt1 = hdr.get("CDELT1")
+                    if (
+                        isinstance(cdelt1, int | float)
+                        and math.isfinite(float(cdelt1))
+                        and abs(float(cdelt1)) > 0.0
+                    ):
+                        return abs(float(cdelt1)) * 3600.0
+        except OSError:
+            pass
+    low = band.strip().lower()
+    for token, scale in DEFAULT_BAND_PIXEL_SCALE_ARCSEC:
+        if token in low:
+            return scale
+    return DEFAULT_OPTICAL_PIXEL_SCALE_ARCSEC
+
+
+def _secondary_peak_mask(
     residual: FloatArray,
     radius: FloatArray,
     threshold: float,
     exclusion_px: float,
-) -> int:
-    """Count strict 3x3 local maxima above ``threshold`` outside ``exclusion_px``."""
+    *,
+    max_radius_px: float | None = None,
+    min_peak_value: float | None = None,
+) -> npt.NDArray[np.bool_]:
+    """Return boolean mask of strict 3x3 local maxima passing radius and flux thresholds."""
     padded = np.pad(residual, 1, mode="constant", constant_values=-np.inf)
     centre = padded[1:-1, 1:-1]
-    is_peak = centre > threshold
+    effective_thresh = threshold if min_peak_value is None else max(threshold, min_peak_value)
+    is_peak = centre > effective_thresh
     ny, nx = residual.shape
     for dy in (-1, 0, 1):
         for dx in (-1, 0, 1):
@@ -189,7 +278,209 @@ def _count_secondary_peaks(
             neighbour = padded[1 + dy : 1 + dy + ny, 1 + dx : 1 + dx + nx]
             is_peak &= centre > neighbour
     is_peak &= radius > exclusion_px
-    return int(np.count_nonzero(is_peak))
+    if max_radius_px is not None:
+        is_peak &= radius <= max_radius_px
+    return np.asarray(is_peak, dtype=np.bool_)
+
+
+def _count_secondary_peaks(
+    residual: FloatArray,
+    radius: FloatArray,
+    threshold: float,
+    exclusion_px: float,
+    *,
+    max_radius_px: float | None = None,
+    min_peak_value: float | None = None,
+) -> int:
+    """Count strict 3x3 local maxima above ``threshold`` outside ``exclusion_px``."""
+    mask = _secondary_peak_mask(
+        residual,
+        radius,
+        threshold,
+        exclusion_px,
+        max_radius_px=max_radius_px,
+        min_peak_value=min_peak_value,
+    )
+    return int(np.count_nonzero(mask))
+
+
+def measure_residual_dipole(
+    image: npt.ArrayLike,
+    *,
+    radius_arcsec: float = DEFAULT_OPTICAL_OUTER_RADIUS_ARCSEC,
+    pixel_scale_arcsec: float = DEFAULT_OPTICAL_PIXEL_SCALE_ARCSEC,
+    radius_px: float | None = None,
+    center_xy: tuple[float, float] | None = None,
+) -> ResidualDipoleMetrics:
+    """Measure bipolar dipole ratio ``|neg_peak| / pos_peak`` and amplitude inside ``6\"``."""
+    if pixel_scale_arcsec <= 0.0 or not math.isfinite(pixel_scale_arcsec):
+        msg = f"pixel_scale_arcsec must be finite and > 0, got {pixel_scale_arcsec!r}"
+        raise CutoutError(msg)
+    r_px = float(radius_px) if radius_px is not None else float(radius_arcsec / pixel_scale_arcsec)
+    if r_px <= 0.0 or not math.isfinite(r_px):
+        msg = f"radius_px must be finite and > 0, got {r_px!r}"
+        raise CutoutError(msg)
+
+    data = np.array(image, dtype=np.float64, copy=True)
+    if data.ndim != 2 or data.size == 0:
+        msg = f"Residual image must be a non-empty 2-D array, got shape {data.shape}"
+        raise CutoutError(msg)
+    ny, nx = data.shape
+    finite = np.isfinite(data)
+    if not np.any(finite):
+        return ResidualDipoleMetrics(
+            pos_peak=0.0,
+            neg_peak_abs=0.0,
+            dipole_ratio=0.0,
+            peak_amplitude=0.0,
+            peak_snr=0.0,
+            pos_peak_snr=0.0,
+            neg_peak_snr=0.0,
+            background_median=0.0,
+            background_std=0.0,
+            radius_px=r_px,
+            pixel_scale_arcsec=pixel_scale_arcsec,
+            is_bipolar_dipole=False,
+        )
+    fill = float(np.median(data[finite]))
+    data[~finite] = fill
+
+    _, bg_median_raw, bg_std_raw = sigma_clipped_stats(data, sigma=3.0, maxiters=5)
+    bg_median = float(bg_median_raw) if math.isfinite(float(bg_median_raw)) else fill
+    mad_std = float(np.median(np.abs(data - bg_median)) * MAD_TO_SIGMA)
+    bg_std = float(bg_std_raw) if math.isfinite(float(bg_std_raw)) else mad_std
+    noise = bg_std if bg_std > NOISE_FLOOR else mad_std
+    residual = data - bg_median
+
+    cx, cy = center_xy if center_xy is not None else ((nx - 1) / 2.0, (ny - 1) / 2.0)
+    yy, xx = np.indices(data.shape, dtype=np.float64)
+    radius = np.hypot(xx - cx, yy - cy)
+    inner = residual[radius <= r_px]
+    if inner.size == 0:
+        inner = residual.ravel()
+
+    pos_peak = max(0.0, float(np.max(inner)))
+    neg_peak_abs = max(0.0, float(-np.min(inner)))
+    peak_amp = max(pos_peak, neg_peak_abs)
+    dipole_ratio = (neg_peak_abs / pos_peak) if pos_peak > NOISE_FLOOR else 0.0
+    if noise > NOISE_FLOOR:
+        pos_snr = pos_peak / noise
+        neg_snr = neg_peak_abs / noise
+        peak_snr = peak_amp / noise
+    else:
+        pos_snr = 0.0
+        neg_snr = 0.0
+        peak_snr = 0.0
+    is_bipolar = pos_snr >= 3.0 and neg_snr >= 3.0 and (0.3 <= dipole_ratio <= 3.0)
+    return ResidualDipoleMetrics(
+        pos_peak=pos_peak,
+        neg_peak_abs=neg_peak_abs,
+        dipole_ratio=dipole_ratio,
+        peak_amplitude=peak_amp,
+        peak_snr=peak_snr,
+        pos_peak_snr=pos_snr,
+        neg_peak_snr=neg_snr,
+        background_median=bg_median,
+        background_std=max(0.0, noise),
+        radius_px=r_px,
+        pixel_scale_arcsec=pixel_scale_arcsec,
+        is_bipolar_dipole=is_bipolar,
+    )
+
+
+def detect_optical_secondary_peaks(
+    image: npt.ArrayLike,
+    *,
+    max_radius_arcsec: float = DEFAULT_OPTICAL_OUTER_RADIUS_ARCSEC,
+    pixel_scale_arcsec: float = DEFAULT_OPTICAL_PIXEL_SCALE_ARCSEC,
+    min_flux_ratio: float = DEFAULT_OPTICAL_MIN_FLUX_RATIO,
+    aperture_radius_px: float = 3.0,
+    annulus_inner_px: float = 6.0,
+    annulus_outer_px: float = 10.0,
+    peak_nsigma: float = 5.0,
+    center_xy: tuple[float, float] | None = None,
+) -> OpticalSecondaryPeakResult:
+    """Detect optical secondary peaks capped to ``max_radius_arcsec`` and ``>= min_flux_ratio``."""
+    if pixel_scale_arcsec <= 0.0 or not math.isfinite(pixel_scale_arcsec):
+        msg = f"pixel_scale_arcsec must be finite and > 0, got {pixel_scale_arcsec!r}"
+        raise CutoutError(msg)
+    if max_radius_arcsec <= 0.0 or not math.isfinite(max_radius_arcsec):
+        msg = f"max_radius_arcsec must be finite and > 0, got {max_radius_arcsec!r}"
+        raise CutoutError(msg)
+    if min_flux_ratio < 0.0 or not math.isfinite(min_flux_ratio):
+        msg = f"min_flux_ratio must be finite and >= 0, got {min_flux_ratio!r}"
+        raise CutoutError(msg)
+
+    outer_px = float(max_radius_arcsec / pixel_scale_arcsec)
+    data = np.array(image, dtype=np.float64, copy=True)
+    if data.ndim != 2 or data.size == 0:
+        msg = f"Cutout image must be a non-empty 2-D array, got shape {data.shape}"
+        raise CutoutError(msg)
+    ny, nx = data.shape
+    finite = np.isfinite(data)
+    if not np.any(finite):
+        return OpticalSecondaryPeakResult(
+            n_peaks=0,
+            max_flux_ratio=0.0,
+            min_offset_arcsec=None,
+            max_peak_snr=0.0,
+            central_peak=0.0,
+            outer_radius_px=outer_px,
+            pixel_scale_arcsec=pixel_scale_arcsec,
+        )
+    fill = float(np.median(data[finite]))
+    data[~finite] = fill
+
+    cx, cy = center_xy if center_xy is not None else ((nx - 1) / 2.0, (ny - 1) / 2.0)
+    yy, xx = np.indices(data.shape, dtype=np.float64)
+    radius = np.hypot(xx - cx, yy - cy)
+
+    annulus = (radius >= annulus_inner_px) & (radius < annulus_outer_px)
+    sky = data[annulus] if np.any(annulus) else data[radius >= aperture_radius_px]
+    if sky.size == 0:
+        sky = data.ravel()
+    background = float(np.median(sky))
+    mad_std = float(np.median(np.abs(sky - background)) * MAD_TO_SIGMA)
+    noise = max(mad_std, NOISE_FLOOR)
+    residual = data - background
+
+    exclusion_px = min(2.0 * aperture_radius_px, max(1.0, outer_px * 0.5))
+    central_mask = radius <= exclusion_px
+    central_peak = max(0.0, float(np.max(residual[central_mask]))) if np.any(central_mask) else 0.0
+    min_peak_val = (min_flux_ratio * central_peak) if central_peak > NOISE_FLOOR else None
+
+    mask = _secondary_peak_mask(
+        residual,
+        radius,
+        threshold=peak_nsigma * noise,
+        exclusion_px=exclusion_px,
+        max_radius_px=outer_px,
+        min_peak_value=min_peak_val,
+    )
+    n_peaks = int(np.count_nonzero(mask))
+    if n_peaks == 0:
+        return OpticalSecondaryPeakResult(
+            n_peaks=0,
+            max_flux_ratio=0.0,
+            min_offset_arcsec=None,
+            max_peak_snr=0.0,
+            central_peak=central_peak,
+            outer_radius_px=outer_px,
+            pixel_scale_arcsec=pixel_scale_arcsec,
+        )
+    peak_vals = residual[mask]
+    peak_radii_arcsec = radius[mask] * pixel_scale_arcsec
+    max_peak = float(np.max(peak_vals))
+    max_ratio = (max_peak / central_peak) if central_peak > NOISE_FLOOR else 0.0
+    return OpticalSecondaryPeakResult(
+        n_peaks=n_peaks,
+        max_flux_ratio=max(0.0, max_ratio),
+        min_offset_arcsec=float(np.min(peak_radii_arcsec)),
+        max_peak_snr=max(0.0, max_peak / noise),
+        central_peak=central_peak,
+        outer_radius_px=outer_px,
+        pixel_scale_arcsec=pixel_scale_arcsec,
+    )
 
 
 def compute_cutout_metrics(

@@ -17,6 +17,8 @@ from astrav.core.schemas import CandidateRecord, FetchStatus
 from astrav.surveys.builtin import VettingSurveyPlugin as ExportedVettingPlugin
 from astrav.surveys.builtin.legacy import (
     CDS_HIPS2FITS_URL,
+    IRSA_SIA_ENDPOINT,
+    IRSA_TAP_ENDPOINT,
     LEGACY_CUTOUT_URL,
     MAST_CAOM_TAP_URL,
     TIER_RESOLUTION_ARCSEC,
@@ -86,17 +88,57 @@ def _make_simple_fits_bytes(*, fill_nan: bool = False, size: int = 8) -> bytes:
     return buf.getvalue()
 
 
+def _make_wcs_fits_bytes(
+    ra_deg: float,
+    dec_deg: float,
+    *,
+    fill_nan: bool = False,
+    size: int = 64,
+    pixscale_arcsec: float = 0.1,
+) -> bytes:
+    data = (
+        np.full((size, size), np.nan, dtype=np.float32)
+        if fill_nan
+        else np.ones((size, size), dtype=np.float32) * 5.0
+    )
+    hdr = fits.Header()
+    hdr["CTYPE1"] = "RA---TAN"
+    hdr["CTYPE2"] = "DEC--TAN"
+    hdr["CRPIX1"] = size / 2.0 + 1.0
+    hdr["CRPIX2"] = size / 2.0 + 1.0
+    hdr["CRVAL1"] = ra_deg
+    hdr["CRVAL2"] = dec_deg
+    hdr["CDELT1"] = -pixscale_arcsec / 3600.0
+    hdr["CDELT2"] = pixscale_arcsec / 3600.0
+    buf = BytesIO()
+    fits.PrimaryHDU(data=data, header=hdr).writeto(buf)
+    return buf.getvalue()
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_legacy_waterfall_euclid_dr10_resid_and_deblending_resolution(tmp_path: Path) -> None:
-    """Waterfall records exact deblending_resolution_arcsec across HST/Euclid/DR10/NIR tiers."""
+    """Waterfall records exact deblending_resolution_arcsec across HST/Euclid DR1/DR10/NIR tiers."""
     ra, dec = 53.709826, -24.526501
     euclid_cone = MocSurveyRouter.cone_moc(ra, dec, 1.0, max_depth=8)
     euclid_cone.save(str(tmp_path / EUCLID_DR1_MOC_FILENAME), format="fits", overwrite=True)
 
     cand = CandidateRecord(candidate_id="CH24_01", ra_deg=ra, dec_deg=dec)
-    plugin = LegacyDr10SurveyPlugin(moc_dir=tmp_path, maxrec=50)
+    # Default check_hst_jwst must be False.
+    assert LegacyDr10SurveyPlugin(moc_dir=tmp_path).check_hst_jwst is False
+
+    plugin = LegacyDr10SurveyPlugin(moc_dir=tmp_path, maxrec=50, check_hst_jwst=True, size_px=16)
     valid_fits = _make_simple_fits_bytes()
+    euclid_mosaic_url = "https://irsacloud.ipac.caltech.edu/ibe/data/euclid/dr1/MER/102021943/VIS/EUC_MER_BGSUB-MOSAIC-VIS_TILE102021943.fits"
+    euclid_mosaic = _make_wcs_fits_bytes(ra, dec, size=64, pixscale_arcsec=0.1)
+
+    def _range_mosaic(request: httpx.Request) -> httpx.Response:
+        rng = request.headers.get("Range", "")
+        if rng.startswith("bytes="):
+            start_s, end_s = rng.removeprefix("bytes=").split("-", 1)
+            start_i, end_i = int(start_s), int(end_s)
+            return httpx.Response(206, content=euclid_mosaic[start_i : end_i + 1])
+        return httpx.Response(200, content=euclid_mosaic)
 
     with respx.mock(assert_all_called=True) as router:
         router.post(MAST_CAOM_TAP_URL).mock(
@@ -105,15 +147,40 @@ async def test_legacy_waterfall_euclid_dr10_resid_and_deblending_resolution(tmp_
                 json={"rows": [{"obs_collection": "HST", "obs_id": "hst_123"}]},
             )
         )
-
-        def _hips_dispatch(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, content=valid_fits)
-
-        def _legacy_dispatch(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, content=valid_fits)
-
-        router.get(CDS_HIPS2FITS_URL).mock(side_effect=_hips_dispatch)
-        router.get(LEGACY_CUTOUT_URL).mock(side_effect=_legacy_dispatch)
+        router.post(IRSA_TAP_ENDPOINT).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "rows": [
+                        {
+                            "object_id": "12345",
+                            "ra": ra,
+                            "dec": dec,
+                            "vis_det": 1,
+                            "flux_vis_psf": 120.0,
+                        }
+                    ]
+                },
+            )
+        )
+        router.get(IRSA_SIA_ENDPOINT).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "rows": [
+                        {
+                            "obs_id": "102021943_VIS",
+                            "energy_bandpassname": "VIS",
+                            "dataproduct_subtype": "science",
+                            "access_url": euclid_mosaic_url,
+                        }
+                    ]
+                },
+            )
+        )
+        router.get(euclid_mosaic_url).mock(side_effect=_range_mosaic)
+        router.get(CDS_HIPS2FITS_URL).mock(return_value=httpx.Response(200, content=valid_fits))
+        router.get(LEGACY_CUTOUT_URL).mock(return_value=httpx.Response(200, content=valid_fits))
         async with httpx.AsyncClient() as http:
             client = SurveyClient(
                 archive_client=HttpxArchiveClient(http),
@@ -125,6 +192,9 @@ async def test_legacy_waterfall_euclid_dr10_resid_and_deblending_resolution(tmp_
     rec = payload.records[0]
     assert rec["hst_obs_count"] == 1
     assert rec["euclid_covered"] is True
+    assert rec["euclid_vis_det"] is True
+    assert rec["euclid_mer_count"] == 1
+    assert rec["euclid_mosaic_obs_id"] == "102021943_VIS"
     assert rec["optical_tier"] == "legacy_dr10"
     assert rec["has_residual"] is True
     assert rec["nir_tier"] == "vhs"
@@ -135,6 +205,34 @@ async def test_legacy_waterfall_euclid_dr10_resid_and_deblending_resolution(tmp_
     assert "residual_fits" in payload.artifacts
     assert "euclid_fits" in payload.artifacts
     assert "nir_fits" in payload.artifacts
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_legacy_default_disables_hst_jwst_with_not_run(tmp_path: Path) -> None:
+    """Default LegacyDr10SurveyPlugin skips MAST and records tier_statuses['hst_jwst']=NOT_RUN."""
+    custom_router = MocSurveyRouter()
+    custom_router.register_mask("legacy_dr10", lambda *_a: True)
+    custom_router.register_mask("euclid_dr1_foundation", lambda *_a: False)
+    custom_router.register_mask("vhs_ukidss", lambda *_a: False)
+
+    cand = CandidateRecord(candidate_id="NO_MAST", ra_deg=150.0, dec_deg=15.0)
+    plugin = LegacyDr10SurveyPlugin(router=custom_router)
+    valid_fits = _make_simple_fits_bytes()
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get(LEGACY_CUTOUT_URL).mock(return_value=httpx.Response(200, content=valid_fits))
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache",
+            )
+            payload = await plugin.fetch(cand, client)
+
+    assert payload.status == FetchStatus.OK
+    rec = payload.records[0]
+    assert rec["tier_statuses"]["hst_jwst"] == "NOT_RUN"
+    assert "hst_jwst" not in rec["tiers_attempted"]
 
 
 @pytest.mark.unit
@@ -261,8 +359,12 @@ async def test_vetting_plugin_all_archives_and_timeout_preservation(tmp_path: Pa
         gaia_source_id=5085509597958589184,
         metadata={"tmass_id": "03345037-2431354"},
     )
-    plugin = VettingSurveyPlugin(moc_dir=tmp_path, env_path=env_file, maxrec=50)
+    plugin = VettingSurveyPlugin(
+        moc_dir=tmp_path, env_path=env_file, maxrec=50, check_xmm=True, check_vsx=True
+    )
     assert plugin.name == "vetting"
+    assert VettingSurveyPlugin(moc_dir=tmp_path).check_xmm is False
+    assert VettingSurveyPlugin(moc_dir=tmp_path).check_vsx is False
 
     assert '"max"' in build_vsx_adql(10.0, 20.0)
     assert '"min"' in build_vsx_adql(10.0, 20.0)
@@ -378,6 +480,52 @@ async def test_vetting_plugin_all_archives_and_timeout_preservation(tmp_path: Pa
 
 @pytest.mark.unit
 @pytest.mark.asyncio
+async def test_vetting_default_disables_broken_xmm_and_vsx_with_not_run(tmp_path: Path) -> None:
+    """Default VettingSurveyPlugin marks 5xmm_dr15 and vsx as NOT_RUN without hitting endpoints."""
+    env_file = tmp_path / ".env"
+    env_file.write_text("ADS_API_KEY=secret_ads_token\n")
+    west_pt = SkyCoord(l=270.0 * u.deg, b=30.0 * u.deg, frame="galactic").icrs
+    cand = CandidateRecord(
+        candidate_id="VET_DEFAULT",
+        ra_deg=float(west_pt.ra.deg),
+        dec_deg=float(west_pt.dec.deg),
+        gaia_source_id=5085509597958589184,
+    )
+    plugin = VettingSurveyPlugin(moc_dir=tmp_path, env_path=env_file, maxrec=50)
+
+    with respx.mock(assert_all_called=True) as router:
+        router.get(EROSITA_DR2_SCS_ENDPOINT).mock(
+            return_value=httpx.Response(200, text="<VOTABLE><RESOURCE/></VOTABLE>")
+        )
+        router.get(SDSS5_VALIS_CONE_ENDPOINT).mock(
+            return_value=httpx.Response(200, json={"results": []})
+        )
+        router.post(SIMBAD_TAP_ENDPOINT).mock(
+            return_value=httpx.Response(
+                200, json={"rows": [{"main_id": "HD 99999", "otype": "Star"}]}
+            )
+        )
+        router.get(SKYBOT_CONE_ENDPOINT).mock(return_value=httpx.Response(200, json=[]))
+        router.get(NASA_ADS_SEARCH_ENDPOINT).mock(
+            return_value=httpx.Response(200, json={"response": {"docs": []}})
+        )
+        async with httpx.AsyncClient() as http:
+            client = SurveyClient(
+                archive_client=HttpxArchiveClient(http),
+                cache_dir=tmp_path / "cache",
+                max_retries=0,
+            )
+            payload = await plugin.fetch(cand, client)
+
+    assert payload.status == FetchStatus.OK
+    sub = payload.records[0]["sub_statuses"]
+    assert sub["5xmm_dr15"] == "NOT_RUN"
+    assert sub["vsx"] == "NOT_RUN"
+    assert not any("5xmm_dr15" in w or "vsx" in w for w in payload.warnings)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
 async def test_truncation_abort_enforced_across_harvesters(tmp_path: Path) -> None:
     """Every TAP-backed harvester returns FetchStatus.TRUNCATED_ABORT when row_count >= maxrec."""
 
@@ -407,7 +555,9 @@ async def test_truncation_abort_enforced_across_harvesters(tmp_path: Path) -> No
         cache_dir=tmp_path / "cache_trunc",
     )
 
-    leg_payload = await LegacyDr10SurveyPlugin(moc_dir=tmp_path, maxrec=3).fetch(cand, client)
+    leg_payload = await LegacyDr10SurveyPlugin(
+        moc_dir=tmp_path, maxrec=3, check_hst_jwst=True
+    ).fetch(cand, client)
     rad_payload = await RadioCutoutSurveyPlugin(moc_dir=tmp_path, maxrec=3).fetch(cand, client)
     vet_payload = await VettingSurveyPlugin(moc_dir=tmp_path, env_path=None, maxrec=3).fetch(
         cand, client
@@ -421,25 +571,44 @@ async def test_truncation_abort_enforced_across_harvesters(tmp_path: Path) -> No
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_legacy_rejects_all_nan_euclid_and_falls_back_to_optical(tmp_path: Path) -> None:
-    """All-NaN Euclid cutout is rejected (no 0.16 arcsec claim) and Legacy DR10 sets resolution."""
+    """All-NaN Euclid DR1 cutout is rejected and Legacy DR10 sets deblending resolution."""
     ra, dec = 53.709826, -24.526501
     euclid_cone = MocSurveyRouter.cone_moc(ra, dec, 1.0, max_depth=8)
     euclid_cone.save(str(tmp_path / EUCLID_DR1_MOC_FILENAME), format="fits", overwrite=True)
 
     cand = CandidateRecord(candidate_id="CH24_44", ra_deg=ra, dec_deg=dec)
-    plugin = LegacyDr10SurveyPlugin(moc_dir=tmp_path, check_hst_jwst=False)
+    plugin = LegacyDr10SurveyPlugin(moc_dir=tmp_path, check_hst_jwst=False, size_px=16)
     nan_fits = _make_simple_fits_bytes(fill_nan=True)
+    nan_euclid = _make_wcs_fits_bytes(ra, dec, fill_nan=True, size=64, pixscale_arcsec=0.1)
     valid_fits = _make_simple_fits_bytes(fill_nan=False)
+    mosaic_url = "https://irsacloud.ipac.caltech.edu/ibe/data/euclid/dr1/MER/102021943/VIS/EUC_MER_BGSUB-MOSAIC-VIS_NAN.fits"
 
-    def _hips_dispatch(request: httpx.Request) -> httpx.Response:
-        hips = request.url.params.get("hips", "")
-        if "Euclid" in hips:
-            return httpx.Response(200, content=nan_fits)
-        # VHS and 2MASS both return all-NaN so optical Legacy DR10 determines resolution.
-        return httpx.Response(200, content=nan_fits)
+    def _range_nan(request: httpx.Request) -> httpx.Response:
+        rng = request.headers.get("Range", "")
+        if rng.startswith("bytes="):
+            start_s, end_s = rng.removeprefix("bytes=").split("-", 1)
+            return httpx.Response(206, content=nan_euclid[int(start_s) : int(end_s) + 1])
+        return httpx.Response(200, content=nan_euclid)
 
     with respx.mock(assert_all_called=True) as router:
-        router.get(CDS_HIPS2FITS_URL).mock(side_effect=_hips_dispatch)
+        router.post(IRSA_TAP_ENDPOINT).mock(return_value=httpx.Response(200, json={"rows": []}))
+        router.get(IRSA_SIA_ENDPOINT).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "rows": [
+                        {
+                            "obs_id": "NAN_VIS",
+                            "energy_bandpassname": "VIS",
+                            "dataproduct_subtype": "science",
+                            "access_url": mosaic_url,
+                        }
+                    ]
+                },
+            )
+        )
+        router.get(mosaic_url).mock(side_effect=_range_nan)
+        router.get(CDS_HIPS2FITS_URL).mock(return_value=httpx.Response(200, content=nan_fits))
         router.get(LEGACY_CUTOUT_URL).mock(return_value=httpx.Response(200, content=valid_fits))
         async with httpx.AsyncClient() as http:
             client = SurveyClient(

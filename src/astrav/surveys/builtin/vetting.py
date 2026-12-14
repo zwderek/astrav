@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -151,15 +152,15 @@ def _extract_list_rows(payload: SurveyPayload, *keys: str) -> list[dict[str, Any
 
 
 def _aggregate_vetting_status(
-    sub_statuses: dict[str, FetchStatus],
+    sub_statuses: Mapping[str, FetchStatus | str],
     total_matches: int,
 ) -> FetchStatus:
-    vals = list(sub_statuses.values())
-    if any(s == FetchStatus.TRUNCATED_ABORT for s in vals):
+    active_vals = [s for s in sub_statuses.values() if isinstance(s, FetchStatus)]
+    if any(s == FetchStatus.TRUNCATED_ABORT for s in active_vals):
         return FetchStatus.TRUNCATED_ABORT
     failure_states = (FetchStatus.TIMEOUT_UNVERIFIED, FetchStatus.CLIENT_ERROR)
-    if vals and all(s in failure_states for s in vals):
-        if any(s == FetchStatus.TIMEOUT_UNVERIFIED for s in vals):
+    if active_vals and all(s in failure_states for s in active_vals):
+        if any(s == FetchStatus.TIMEOUT_UNVERIFIED for s in active_vals):
             return FetchStatus.TIMEOUT_UNVERIFIED
         return FetchStatus.CLIENT_ERROR
     core_statuses = [sub_statuses.get(core) for core in CORE_VETTING_ARCHIVES]
@@ -167,7 +168,7 @@ def _aggregate_vetting_status(
         return FetchStatus.TIMEOUT_UNVERIFIED
     if any(s == FetchStatus.CLIENT_ERROR for s in core_statuses):
         return FetchStatus.CLIENT_ERROR
-    if total_matches > 0 or any(s == FetchStatus.OK for s in vals):
+    if total_matches > 0 or any(s == FetchStatus.OK for s in active_vals):
         return FetchStatus.OK
     return FetchStatus.EMPTY_VERIFIED
 
@@ -190,6 +191,8 @@ class VettingSurveyPlugin:
         router: MocSurveyRouter | None = None,
         moc_dir: str | Path = "./data/mocs",
         env_path: str | Path | None = ".env",
+        check_xmm: bool = False,
+        check_vsx: bool = False,
     ) -> None:
         self.xray_radius_arcsec = xray_radius_arcsec
         self.catalog_radius_arcsec = catalog_radius_arcsec
@@ -199,6 +202,8 @@ class VettingSurveyPlugin:
         self.ads_rows = min(ads_rows, max(1, maxrec - 1))
         self.router = router or MocSurveyRouter.with_default_surveys(moc_dir=moc_dir)
         self.env_path = env_path
+        self.check_xmm = check_xmm
+        self.check_vsx = check_vsx
 
     async def _query_tap_with_timeout(
         self,
@@ -298,7 +303,7 @@ class VettingSurveyPlugin:
         dec = candidate.dec_deg
         cid = candidate.candidate_id
 
-        sub_statuses: dict[str, FetchStatus] = {}
+        sub_statuses: dict[str, FetchStatus | str] = {}
         warnings: list[str] = []
         query_sha = ""
 
@@ -315,6 +320,32 @@ class VettingSurveyPlugin:
                 build_erosita_dr2_scs_params(ra, dec, radius_arcsec=self.xray_radius_arcsec),
                 candidate_id=cid,
                 timeout_s=min(self.vetting_timeout_s, 25.0),
+            )
+
+        async def _run_xmm() -> SurveyPayload | None:
+            if not self.check_xmm:
+                return None
+            return await self._query_tap_with_timeout(
+                client,
+                "5xmm_dr15",
+                "nxsa.esac.esa.int",
+                XMM_5DR15_TAP_ENDPOINT,
+                build_xmm_5dr15_adql(ra, dec, radius_arcsec=self.xray_radius_arcsec),
+                candidate_id=cid,
+                timeout_s=min(self.vetting_timeout_s, 25.0),
+            )
+
+        async def _run_vsx() -> SurveyPayload | None:
+            if not self.check_vsx:
+                return None
+            return await self._query_tap_with_timeout(
+                client,
+                "vsx",
+                "tapvizier.cds.unistra.fr",
+                VSX_VIZIER_TAP_ENDPOINT,
+                build_vsx_adql(ra, dec, radius_arcsec=self.catalog_radius_arcsec),
+                candidate_id=cid,
+                timeout_s=self.vetting_timeout_s,
             )
 
         async def _run_simbad() -> SurveyPayload:
@@ -349,15 +380,7 @@ class VettingSurveyPlugin:
             skybot_payload,
         ) = await asyncio.gather(
             _run_erosita(),
-            self._query_tap_with_timeout(
-                client,
-                "5xmm_dr15",
-                "nxsa.esac.esa.int",
-                XMM_5DR15_TAP_ENDPOINT,
-                build_xmm_5dr15_adql(ra, dec, radius_arcsec=self.xray_radius_arcsec),
-                candidate_id=cid,
-                timeout_s=min(self.vetting_timeout_s, 25.0),
-            ),
+            _run_xmm(),
             self._fetch_json_with_timeout(
                 client,
                 "sdss5_dr20_valis",
@@ -373,15 +396,7 @@ class VettingSurveyPlugin:
                 timeout_s=min(self.vetting_timeout_s, 25.0),
             ),
             _run_simbad(),
-            self._query_tap_with_timeout(
-                client,
-                "vsx",
-                "tapvizier.cds.unistra.fr",
-                VSX_VIZIER_TAP_ENDPOINT,
-                build_vsx_adql(ra, dec, radius_arcsec=self.catalog_radius_arcsec),
-                candidate_id=cid,
-                timeout_s=self.vetting_timeout_s,
-            ),
+            _run_vsx(),
             self._fetch_json_with_timeout(
                 client,
                 "skybot",
@@ -410,11 +425,15 @@ class VettingSurveyPlugin:
         else:
             sub_statuses["erosita_de_dr2"] = FetchStatus.EMPTY_VERIFIED
 
-        # 2. 5XMM-DR15.
-        query_sha = query_sha or xmm_payload.query_sha256
-        sub_statuses["5xmm_dr15"] = xmm_payload.status
-        warnings.extend(xmm_payload.warnings)
-        xmm_matches = list(xmm_payload.records)
+        # 2. 5XMM-DR15 (disabled by default while upstream XSA TAP is unavailable).
+        xmm_matches: list[dict[str, Any]] = []
+        if xmm_payload is not None:
+            query_sha = query_sha or xmm_payload.query_sha256
+            sub_statuses["5xmm_dr15"] = xmm_payload.status
+            warnings.extend(xmm_payload.warnings)
+            xmm_matches = list(xmm_payload.records)
+        else:
+            sub_statuses["5xmm_dr15"] = "NOT_RUN"
 
         # 3. SDSS-V DR20 Valis.
         query_sha = query_sha or valis_payload.query_sha256
@@ -444,10 +463,14 @@ class VettingSurveyPlugin:
             }
         )
 
-        # 5. VSX.
-        sub_statuses["vsx"] = vsx_payload.status
-        warnings.extend(vsx_payload.warnings)
-        vsx_matches = list(vsx_payload.records)
+        # 5. VSX (disabled by default while upstream VizieR TAP is unavailable).
+        vsx_matches: list[dict[str, Any]] = []
+        if vsx_payload is not None:
+            sub_statuses["vsx"] = vsx_payload.status
+            warnings.extend(vsx_payload.warnings)
+            vsx_matches = list(vsx_payload.records)
+        else:
+            sub_statuses["vsx"] = "NOT_RUN"
 
         # 6. SkyBoT (explicitly distance-filtered to skybot_radius_arcsec).
         raw_skybot = _extract_list_rows(skybot_payload, "data", "objects", "results")

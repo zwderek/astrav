@@ -10,11 +10,15 @@ from astrav.surveys.http_archive import (
 )
 from astrav.surveys.moc_router import (
     EUCLID_DR1_MOC_FILENAME,
+    LOTSS_DR2_MOC_FILENAME,
+    LOTSS_DR2_MOC_URL,
     MocSurveyRouter,
     coerce_sky_angles,
+    ensure_lotss_dr2_moc,
     healpix_nested_index,
     icrs_to_galactic,
     load_euclid_dr1_moc,
+    load_lotss_dr2_moc,
 )
 from astrav.surveys.tools import (
     BoundedCutoutInput,
@@ -26,6 +30,8 @@ from astrav.surveys.tools import (
 
 __all__ = [
     "EUCLID_DR1_MOC_FILENAME",
+    "LOTSS_DR2_MOC_FILENAME",
+    "LOTSS_DR2_MOC_URL",
     "BoundedCutoutInput",
     "BoundedCutoutOutput",
     "HttpxArchiveClient",
@@ -36,10 +42,12 @@ __all__ = [
     "SurveyClient",
     "build_network_survey_tools",
     "coerce_sky_angles",
+    "ensure_lotss_dr2_moc",
     "fits_has_finite_pixels",
     "has_fits_magic",
     "healpix_nested_index",
     "icrs_to_galactic",
     "load_env_secret",
     "load_euclid_dr1_moc",
+    "load_lotss_dr2_moc",
 ]

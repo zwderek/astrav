@@ -1,0 +1,135 @@
+"""Offline unit tests for NEOWISE 10.6-year correlated variability and empirical ranks."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from astrav.guardrails.variability import (
+    VariabilityControlRef,
+    VariabilityEpoch,
+    VariabilityPayload,
+    compute_linear_slope_mag_yr,
+    compute_stetson_j,
+    empirical_percentile_rank,
+    evaluate_variability,
+    load_variability,
+)
+
+pytestmark = pytest.mark.unit
+
+
+def test_stetson_j_and_linear_slope_math() -> None:
+    # Correlated simultaneous brightening/fading yields strongly positive Stetson J.
+    mjds = [56700.0 + i * 182.625 for i in range(20)]
+    w1_mags = [11.0 + 0.03 * (i / 2.0) for i in range(20)]
+    w2_mags = [10.8 + 0.03 * (i / 2.0) for i in range(20)]
+    errs = [0.02] * 20
+
+    sj = compute_stetson_j(w1_mags, errs, w2_mags, errs)
+    assert sj is not None and sj > 2.0
+
+    # Linear slope recovers +0.03 mag/yr (0.015 per 0.5 yr step -> 0.03 mag/yr).
+    slope_w1 = compute_linear_slope_mag_yr(mjds, w1_mags, errs)
+    assert slope_w1 == pytest.approx(0.03, rel=1e-6)
+
+    # Anti-correlated bands yield negative Stetson J.
+    w2_anti = [10.8 - 0.03 * (i / 2.0) for i in range(20)]
+    sj_anti = compute_stetson_j(w1_mags, errs, w2_anti, errs)
+    assert sj_anti is not None and sj_anti < -2.0
+
+    # Fewer than 2 epochs returns None.
+    assert compute_stetson_j([11.0], [0.02], [10.8], [0.02]) is None
+    assert compute_linear_slope_mag_yr([56700.0], [11.0], [0.02]) is None
+
+
+def test_empirical_percentile_rank_and_summary_evaluation() -> None:
+    ctrl_j = [-0.20 + 0.006 * i for i in range(100)]  # max ~ 0.394
+    ctrl_slope = [0.0005 * i for i in range(100)]  # max ~ 0.0495
+    assert empirical_percentile_rank(0.55, ctrl_j) == pytest.approx(100.0)
+    assert empirical_percentile_rank(-1.0, ctrl_j) == pytest.approx(0.0)
+
+    payload = VariabilityPayload(
+        stetson_j_w1_w2=0.82,
+        w1_slope_mag_yr=-0.06,
+        w2_slope_mag_yr=-0.055,
+        baseline_years=10.5,
+        n_epochs_clean=240,
+        n_paired_epochs=230,
+        control_ref=VariabilityControlRef(
+            stetson_j_samples=ctrl_j,
+            w1_abs_slope_samples=ctrl_slope,
+            w2_abs_slope_samples=ctrl_slope,
+        ),
+        gaia_phot_variable_flag="VARIABLE",
+        gaia_vari_rotation_modulation=True,
+    )
+    res = evaluate_variability(payload)
+    assert res.is_stetson_j_p99 is True
+    assert res.variability_dust_claim_vetoed is False
+    assert res.gaia_youth_activity_correlate is True
+    assert res.stetson_j_pct == pytest.approx(100.0)
+    assert res.w1_slope_pct == pytest.approx(100.0)
+    assert res.w2_slope_pct == pytest.approx(100.0)
+    assert "VAR_STETSON_J_P99" in res.flags
+    assert "VAR_GAIA_YOUTH_ACTIVITY_CORRELATE" in res.flags
+    assert "VAR_GAIA_ROTATION_MODULATION_CORRELATE" in res.flags
+    assert "VAR_EB_NON_DUST" not in res.flags
+    # Never emit formal per-epoch slope sigmas.
+    assert not any("sigma" in k or "slope_err" in k for k in res.metrics)
+
+
+def test_variability_raw_epochs_and_eb_non_dust_veto(tmp_path: Path) -> None:
+    epochs = [
+        VariabilityEpoch(
+            mjd=56700.0 + i * 182.625,
+            w1_mag=11.0 + 0.02 * (i / 2.0),
+            w1_err=0.02,
+            w2_mag=10.7 + 0.02 * (i / 2.0),
+            w2_err=0.02,
+        )
+        for i in range(16)
+    ]
+    payload = VariabilityPayload(
+        epochs=epochs,
+        gaia_phot_variable_flag="VARIABLE",
+        gaia_vari_eclipsing_binary=True,
+    )
+    (tmp_path / "variability.json").write_text(
+        json.dumps(payload.model_dump(mode="json", exclude_none=True)),
+        encoding="utf-8",
+    )
+    loaded = load_variability(tmp_path)
+    assert loaded is not None
+    res = evaluate_variability(loaded)
+    assert res.n_epochs_clean == 16
+    assert res.n_paired_epochs == 16
+    assert res.baseline_years == pytest.approx(7.5, rel=1e-3)
+    assert res.w1_slope_mag_yr == pytest.approx(0.02, rel=1e-6)
+    assert res.is_stetson_j_p99 is True
+    assert res.variability_dust_claim_vetoed is True
+    assert "VAR_STETSON_J_P99" in res.flags
+    assert "VAR_EB_NON_DUST" in res.flags
+    assert res.metrics["variability_dust_claim_vetoed"] == 1.0
+
+    # VarWISE EB class also triggers VAR_EB_NON_DUST.
+    eb_varwise = evaluate_variability(
+        VariabilityPayload(stetson_j_w1_w2=0.2, n_epochs_clean=50, varwise_class="EB")
+    )
+    assert eb_varwise.variability_dust_claim_vetoed is True
+    assert "VAR_EB_NON_DUST" in eb_varwise.flags
+
+    # Insufficient epochs suppresses VAR_STETSON_J_P99.
+    sparse = evaluate_variability(
+        VariabilityPayload(
+            stetson_j_w1_w2=1.5,
+            n_epochs_clean=4,
+            baseline_years=0.5,
+            min_epochs_for_flag=10,
+        )
+    )
+    assert sparse.is_stetson_j_p99 is False
+    assert "VAR_STETSON_J_P99" not in sparse.flags
+    assert load_variability(tmp_path / "missing") is None

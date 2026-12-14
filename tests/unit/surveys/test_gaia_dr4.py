@@ -56,6 +56,9 @@ async def test_gaia_dr4_auth_indexed_lookups_nss_excess_and_neighbors(tmp_path: 
             "phot_g_mean_flux": 1000.0,
             "phot_bp_mean_flux": 610.0,
             "phot_rp_mean_flux": 640.0,
+            "phot_variable_flag": "VARIABLE",
+            "phot_variable_best_class": "SOLARLIKE",
+            "phot_variable_score": 0.992,
             "observation_time": 1.95e15,
         }
     ]
@@ -67,6 +70,43 @@ async def test_gaia_dr4_auth_indexed_lookups_nss_excess_and_neighbors(tmp_path: 
             "nss_eccentricity": 0.25,
             "nss_significance": 18.4,
             "nss_semi_major_axis": 0.9,
+        }
+    ]
+    nss_accel_rows = [
+        {
+            "source_id": 5085509597958589184,
+            "nss_accel_solution_type": "Acceleration7",
+            "nss_accel_significance": 8.2,
+            "nss_accel_ra": -0.015,
+            "nss_accel_dec": 0.092,
+        }
+    ]
+    vari_summary_rows = [
+        {
+            "source_id": 5085509597958589184,
+            "num_selected_g_fov": 95,
+            "std_dev_mag_g_fov": 0.042,
+            "range_mag_g_fov": 0.18,
+            "stetson_mag_g_fov": 12.5,
+            "in_vari_eclipsing_binary": True,
+            "in_vari_rotation_modulation": True,
+        }
+    ]
+    vari_eb_rows = [
+        {
+            "source_id": 5085509597958589184,
+            "frequency": 0.25,
+            "model_type": "TWOGAUSSIANS",
+            "classification_score": 0.87,
+        }
+    ]
+    vari_rot_rows = [
+        {
+            "source_id": 5085509597958589184,
+            "best_rotation_period": 3.52,
+            "best_rotation_period_fap": 1e-6,
+            "max_activity_index_g": 0.14,
+            "num_segments": 5,
         }
     ]
     neighbor_rows = [
@@ -110,6 +150,14 @@ async def test_gaia_dr4_auth_indexed_lookups_nss_excess_and_neighbors(tmp_path: 
             return httpx.Response(200, json={"rows": dr3_rows})
         if "nss_two_body_orbit" in body:
             return httpx.Response(200, json={"rows": nss_rows})
+        if "nss_acceleration_astro" in body:
+            return httpx.Response(200, json={"rows": nss_accel_rows})
+        if "vari_summary" in body:
+            return httpx.Response(200, json={"rows": vari_summary_rows})
+        if "vari_eclipsing_binary" in body:
+            return httpx.Response(200, json={"rows": vari_eb_rows})
+        if "vari_rotation_modulation" in body:
+            return httpx.Response(200, json={"rows": vari_rot_rows})
         if "sep_arcsec" in body:
             return httpx.Response(200, json={"rows": neighbor_rows})
         return httpx.Response(200, json={"rows": source_rows})
@@ -127,7 +175,7 @@ async def test_gaia_dr4_auth_indexed_lookups_nss_excess_and_neighbors(tmp_path: 
             payload = await plugin.fetch(cand, client)
 
     assert login_route.call_count == 1
-    assert tap_route.call_count == 4
+    assert tap_route.call_count == 8
     assert payload.status == FetchStatus.OK
     assert "gaia_dr4_obmt_ns_bug_corrected" in payload.warnings
 
@@ -135,8 +183,22 @@ async def test_gaia_dr4_auth_indexed_lookups_nss_excess_and_neighbors(tmp_path: 
     assert rec["ruwe"] == pytest.approx(1.12)
     assert rec["ipd_frac_multi_peak"] == 2
     assert rec["phot_bp_rp_excess_factor"] == pytest.approx(1.25)
+    assert rec["gaia_phot_variable_flag"] == "VARIABLE"
+    assert rec["gaia_phot_variable_best_class"] == "SOLARLIKE"
+    assert rec["gaia_phot_variable_score"] == pytest.approx(0.992)
+    assert rec["has_vari_summary"] is True
+    assert rec["vari_num_selected_g_fov"] == 95
+    assert rec["vari_std_dev_mag_g_fov"] == pytest.approx(0.042)
+    assert rec["has_vari_eclipsing_binary"] is True
+    assert rec["vari_eb_period_days"] == pytest.approx(4.0)
+    assert rec["has_vari_rotation_modulation"] is True
+    assert rec["vari_rot_period_days"] == pytest.approx(3.52)
+    assert rec["vari_rot_activity_index_g"] == pytest.approx(0.14)
     assert rec["has_nss_two_body_orbit"] is True
     assert rec["nss_solution_type"] == "Orbital"
+    assert rec["has_nss_acceleration_astro"] is True
+    assert rec["nss_accel_solution_type"] == "Acceleration7"
+    assert rec["nss_accel_significance"] == pytest.approx(8.2)
     assert rec["neighbor_count_3arcsec"] == 1
     assert rec["neighbor_count_10arcsec"] == 2
     assert rec["neighbor_count_30arcsec"] == 3
@@ -193,6 +255,40 @@ async def test_gaia_dr4_direct_control_and_batched_tap_upload_with_neighbors(
             return httpx.Response(
                 200, json={"rows": [{"source_id": 2001, "nss_solution_type": "SB1"}]}
             )
+        if "nss_acceleration_astro" in body:
+            return httpx.Response(
+                200,
+                json={
+                    "rows": [
+                        {
+                            "source_id": 9001,
+                            "nss_accel_solution_type": "JerkColour",
+                            "nss_accel_significance": 7.7,
+                        }
+                    ]
+                },
+            )
+        if "vari_summary" in body:
+            return httpx.Response(
+                200,
+                json={
+                    "rows": [
+                        {
+                            "source_id": 2001,
+                            "num_selected_g_fov": 80,
+                            "in_vari_eclipsing_binary": False,
+                            "in_vari_rotation_modulation": True,
+                        }
+                    ]
+                },
+            )
+        if "vari_eclipsing_binary" in body:
+            return httpx.Response(200, json={"rows": []})
+        if "vari_rotation_modulation" in body:
+            return httpx.Response(
+                200,
+                json={"rows": [{"source_id": 2001, "best_rotation_period": 4.1}]},
+            )
         if "sep_arcsec" in body:
             return httpx.Response(
                 200,
@@ -209,6 +305,7 @@ async def test_gaia_dr4_direct_control_and_batched_tap_upload_with_neighbors(
                         "ruwe": 1.01,
                         "phot_g_mean_mag": 14.0,
                         "phot_g_mean_flux": 1000.0,
+                        "phot_variable_flag": "VARIABLE",
                     },
                     {
                         "source_id": 9001,
@@ -217,6 +314,7 @@ async def test_gaia_dr4_direct_control_and_batched_tap_upload_with_neighbors(
                         "ruwe": 0.99,
                         "phot_g_mean_mag": 14.5,
                         "phot_g_mean_flux": 500.0,
+                        "phot_variable_flag": "NON_VARIABLE",
                     },
                 ]
             },
@@ -264,11 +362,17 @@ async def test_gaia_dr4_direct_control_and_batched_tap_upload_with_neighbors(
     assert results["CH24_01"].status == FetchStatus.OK
     assert results["CH24_01"].records[0]["dr4_source_id"] == 2001
     assert results["CH24_01"].records[0]["has_nss_two_body_orbit"] is True
+    assert results["CH24_01"].records[0]["has_nss_acceleration_astro"] is False
+    assert results["CH24_01"].records[0]["gaia_phot_variable_flag"] == "VARIABLE"
+    assert results["CH24_01"].records[0]["has_vari_rotation_modulation"] is True
+    assert results["CH24_01"].records[0]["has_vari_eclipsing_binary"] is False
     assert results["CH24_01"].records[0]["neighbor_count_10arcsec"] == 1
     assert results["CH24_01"].records[0]["neighbor_flux_ratio_10arcsec"] == pytest.approx(0.05)
 
     assert results["CTRL_001"].status == FetchStatus.OK
     assert results["CTRL_001"].records[0]["source_id"] == 9001
+    assert results["CTRL_001"].records[0]["has_nss_acceleration_astro"] is True
+    assert results["CTRL_001"].records[0]["gaia_phot_variable_flag"] == "NON_VARIABLE"
     assert results["CTRL_001"].records[0]["neighbor_count_10arcsec"] == 1
     assert results["CTRL_001"].records[0]["neighbor_flux_ratio_10arcsec"] == pytest.approx(0.10)
 

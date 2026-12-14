@@ -15,11 +15,17 @@ from astrav.core.schemas import FetchStatus, SelectionManifest, SurveyPayload
 from astrav.sources.coldcase import ColdCaseTableSource
 from astrav.sources.controls import (
     GaiaDr4ControlSource,
+    assign_stratified_splits,
+    build_gaia_allwise_control_pool_adql,
     build_gaia_dr4_control_pool_adql,
+    compute_w3_snr,
     evaluate_control_match_balance,
     fetch_gaia_dr4_control_pool,
+    fit_clean_w1_w3_locus,
     load_target_rows,
     match_controls,
+    match_controls_with_split,
+    match_excess_controls,
     write_control_catalog,
 )
 from astrav.sources.sweep import PreRegisteredSweepSource
@@ -203,3 +209,130 @@ def test_coldcase_parquet_and_json_formats(tmp_path: Path) -> None:
     bad.write_text("bad", encoding="utf-8")
     with pytest.raises(ValueError, match="Unsupported cold-case table format"):
         list(ColdCaseTableSource(bad).iter_candidates(manifest))
+
+
+@pytest.mark.unit
+def test_control_500_split_and_excess_150_generation_roundtrip(tmp_path: Path) -> None:
+    """Deterministic 500 (250/250 split) and 150 excess-enriched control samplers round-trip."""
+    targets = load_target_rows(REPO_ROOT / "manifests" / "contardo_hogg_53.csv")
+    rng = np.random.default_rng(98765)
+
+    # Synthesize a clean pool of 900 stars and an excess-enriched pool of 350 stars.
+    clean_pool: list[dict[str, Any]] = []
+    for idx in range(900):
+        base = targets[idx % len(targets)]
+        bprp = float(base["bp_rp"]) + float(rng.normal(0.0, 0.015))
+        w1 = 13.0 + float(rng.normal(0.0, 0.2))
+        w3 = w1 - (0.02 + 0.04 * bprp + float(rng.normal(0.0, 0.03)))
+        clean_pool.append(
+            {
+                "source_id": 10_000_000_000_000 + idx,
+                "ra": float(rng.uniform(0.0, 360.0)),
+                "dec": float(rng.uniform(-80.0, 75.0)),
+                "ref_epoch": 2017.5,
+                "pmra": 2.0,
+                "pmdec": -1.0,
+                "parallax": 1.2,
+                "parallax_error": 0.04,
+                "l": 140.0,
+                "b": float(base["b_deg"]) + float(rng.normal(0.0, 0.8)),
+                "phot_g_mean_mag": float(base["phot_g_mean_mag"]) + float(rng.normal(0.0, 0.05)),
+                "bp_rp": bprp,
+                "ruwe": 1.01,
+                "ipd_frac_multi_peak": 0,
+                "w1mpro": w1,
+                "w1mpro_error": 0.025,
+                "w2mpro": w1 - 0.01,
+                "w2mpro_error": 0.03,
+                "w3mpro": w3,
+                "w3mpro_error": 0.15,
+                "allwise_designation": f"J000000.00+0000{idx:04d}",
+            }
+        )
+
+    locus = fit_clean_w1_w3_locus(clean_pool, min_w3_snr=3.0)
+    assert locus[0] == pytest.approx(0.02, abs=0.05)
+    assert locus[1] == pytest.approx(0.04, abs=0.05)
+    assert compute_w3_snr(0.21714) == pytest.approx(5.0, abs=0.01)
+
+    ctrl_500_a = match_controls_with_split(targets, clean_pool, n_controls=500, calibrate_count=250)
+    ctrl_500_b = match_controls_with_split(targets, clean_pool, n_controls=500, calibrate_count=250)
+    assert ctrl_500_a == ctrl_500_b
+    assert len(ctrl_500_a) == 500
+    cal = [r for r in ctrl_500_a if r["split"] == "calibrate"]
+    val = [r for r in ctrl_500_a if r["split"] == "validate"]
+    assert len(cal) == 250
+    assert len(val) == 250
+    assert evaluate_control_match_balance(targets, cal)["ks_pvalue_g"] > 0.2
+    assert evaluate_control_match_balance(targets, val)["ks_pvalue_g"] > 0.2
+
+    out_500 = write_control_catalog(ctrl_500_a, tmp_path / "control_500.parquet")
+    cal_manifest = SelectionManifest(
+        manifest_id="cal_split",
+        cuts={"control_catalog_path": str(out_500), "control_split": "calibrate"},
+    )
+    val_manifest = SelectionManifest(
+        manifest_id="val_split",
+        cuts={"control_catalog_path": str(out_500), "control_split": "validate"},
+    )
+    assert len(list(GaiaDr4ControlSource().iter_candidates(cal_manifest))) == 250
+    assert len(list(GaiaDr4ControlSource().iter_candidates(val_manifest))) == 250
+
+    # Excess pool: mix valid high-SNR red stars with low-SNR and non-excess contaminants.
+    excess_pool: list[dict[str, Any]] = []
+    for idx in range(300):
+        base = targets[idx % len(targets)]
+        bprp = float(base["bp_rp"]) + float(rng.normal(0.0, 0.02))
+        w1 = 13.0
+        excess_pool.append(
+            {
+                "source_id": 20_000_000_000_000 + idx,
+                "ra": float(rng.uniform(0.0, 360.0)),
+                "dec": float(rng.uniform(-80.0, 75.0)),
+                "ref_epoch": 2017.5,
+                "b": float(base["b_deg"]) + float(rng.normal(0.0, 0.8)),
+                "phot_g_mean_mag": float(base["phot_g_mean_mag"]) + float(rng.normal(0.0, 0.05)),
+                "bp_rp": bprp,
+                "ruwe": 1.05,
+                "ipd_frac_multi_peak": 1,
+                "w1mpro": w1,
+                "w1mpro_error": 0.025,
+                "w3mpro": w1 - (1.2 + 0.04 * bprp),
+                "w3mpro_error": 0.10,  # SNR ~ 10.9 >= 5
+                "allwise_designation": f"J111111.11-1111{idx:04d}",
+            }
+        )
+    # Add contaminants that MUST be rejected: low W3 SNR, no W1-W3 excess, and CH53 target ID.
+    excess_pool.append({**excess_pool[0], "source_id": 29_000_000_000_001, "w3mpro_error": 0.40})
+    excess_pool.append({**excess_pool[0], "source_id": 29_000_000_000_002, "w3mpro": 12.9})
+    excess_pool.append({**excess_pool[0], "source_id": int(targets[0]["gaia_source_id"])})
+
+    ctrl_150 = match_excess_controls(
+        targets,
+        excess_pool,
+        n_controls=150,
+        min_w3_snr=5.0,
+        min_w1_w3_excess=0.50,
+        clean_locus=locus,
+        exclude_source_ids={r["gaia_source_id"] for r in ctrl_500_a},
+    )
+    assert len(ctrl_150) == 150
+    assert ctrl_150[0]["candidate_id"] == "CTRLX_001"
+    exc_ids = {r["gaia_source_id"] for r in ctrl_150}
+    assert 29_000_000_000_001 not in exc_ids
+    assert 29_000_000_000_002 not in exc_ids
+    assert int(targets[0]["gaia_source_id"]) not in exc_ids
+    assert all(r["w3_snr"] >= 5.0 for r in ctrl_150)
+    assert all(r["w1_minus_w3_excess"] >= 0.50 for r in ctrl_150)
+
+    # Validate AllWISE ADQL builders (clean & excess) contain POWER-based M_G and W3 cuts.
+    adql_clean = build_gaia_allwise_control_pool_adql(targets, require_w3_excess=False)
+    adql_exc = build_gaia_allwise_control_pool_adql(targets, require_w3_excess=True)
+    assert "allwise_best_neighbour" in adql_clean
+    assert "POWER(10.0" in adql_clean
+    assert "w3mpro_error <=" in adql_exc
+    assert "(aw.w1mpro - aw.w3mpro) >=" in adql_exc
+
+    # assign_stratified_splits bounds validation.
+    with pytest.raises(ValueError, match="calibrate_count"):
+        assign_stratified_splits(ctrl_150, calibrate_count=151)

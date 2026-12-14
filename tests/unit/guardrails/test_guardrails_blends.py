@@ -17,6 +17,7 @@ from astrav.core.schemas import CandidateRecord
 from astrav.guardrails.blends import (
     BlendInput,
     HotDogBlendFalsifier,
+    ResidualDipoleGBin,
     evaluate_blend_prior,
     expected_contaminants,
     hotdog_psf_blend_probability,
@@ -327,3 +328,218 @@ def test_has_measured_excess_false_skips_chance_blend_but_keeps_vetoes(tmp_path:
     assert out.passed is True
     assert out.flags == []
     assert out.metrics["optical_residual_n_sources"] == 0.0
+
+
+def test_calibrated_hard_vs_soft_veto_split_and_ungated_nss() -> None:
+    # 1. Hard vetoes ONLY trigger triggered_mimic = True.
+    assert evaluate_blend_prior(
+        BlendInput(
+            candidate_id="h_radio",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            radio_peak_snr=5.2,
+        )
+    ).flags == ["AUTO_MIMIC_RADIO_AGN"]
+
+    # Hard cc_flags D/P/H/O only on detected bands (not lowercase, not undetected 'U' band).
+    assert (
+        "AUTO_MIMIC_WISE_ARTIFACT"
+        not in evaluate_blend_prior(
+            BlendInput(
+                candidate_id="w_soft_cc",
+                excess_flux_mjy=5.0,
+                calibrated_veto_mode=True,
+                wise_cc_flags="00dD",
+                wise_ph_qual="AAAU",
+            )
+        ).flags
+    )
+    hard_cc = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="w_hard_cc",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            wise_cc_flags="00D0",
+            wise_ph_qual="AAAU",
+        )
+    )
+    assert hard_cc.triggered_mimic is True
+    assert "AUTO_MIMIC_WISE_ARTIFACT" in hard_cc.flags
+
+    # W4 cirrus hard-vetoes ONLY when W3 excess < 3 sigma.
+    cirrus_with_w3 = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="w_cirrus_ok",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            wise_w4_cirrus_var=9.0,
+            w3_excess_snr=4.5,
+        )
+    )
+    assert cirrus_with_w3.triggered_mimic is False
+    assert "AUTO_MIMIC_WISE_ARTIFACT" not in cirrus_with_w3.flags
+
+    cirrus_no_w3 = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="w_cirrus_bad",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            wise_w4_cirrus_var=9.0,
+            w3_excess_snr=1.5,
+        )
+    )
+    assert cirrus_no_w3.triggered_mimic is True
+    assert "AUTO_MIMIC_WISE_ARTIFACT" in cirrus_no_w3.flags
+
+    # Gaia 3" neighbor >= 0.05 and hard binary (RUWE >= 2.5 or IPD >= 10).
+    nb3 = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="g_nb3",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            gaia_neighbor_3arcsec_flux_ratio=0.06,
+        )
+    )
+    assert nb3.triggered_mimic is True
+    assert "GAIA_NEIGHBOR_3ARCSEC" in nb3.flags
+
+    hard_bin = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="g_bin",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            gaia_ruwe=2.6,
+        )
+    )
+    assert hard_bin.triggered_mimic is True
+    assert "GAIA_HARD_BINARY" in hard_bin.flags
+
+    # 2. All 10 soft risk scores keep triggered_mimic = False and passed = True.
+    soft_all = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="soft_all",
+            excess_flux_mjy=0.05,
+            excess_flux_err_mjy=0.01,
+            excess_band="W3",
+            calibrated_veto_mode=True,
+            sed_excess_required=True,
+            sed_mimic_binary=True,
+            sed_mimic_hotdog=True,
+            optical_secondary_peaks_in_6as=1,
+            optical_secondary_max_flux_ratio=0.12,
+            gaia_g_mag=14.2,
+            residual_dipole_ratio=0.9,
+            residual_peak_snr=18.0,
+            residual_dipole_g_bins=[
+                ResidualDipoleGBin(g_min=10.0, g_max=13.0, p95_peak_snr=30.0),
+                ResidualDipoleGBin(g_min=13.0, g_max=16.0, p95_peak_snr=12.0),
+            ],
+            gaia_ruwe=1.8,
+            gaia_nss_two_body_orbit=True,
+            gaia_vari_rotation_modulation=True,
+            simbad_otype="BY*",
+            gaia_vari_eclipsing_binary=True,
+            control_percentiles={"dipole_snr": 97.5},
+        )
+    )
+    assert soft_all.passed is True
+    assert soft_all.triggered_mimic is False
+    assert soft_all.metrics["n_hard_vetoes"] == 0.0
+    assert soft_all.metrics["n_soft_risk_flags"] == 10.0
+    assert soft_all.metrics["beam_fwhm_arcsec"] == pytest.approx(6.5)
+    assert soft_all.metrics["control_pct.dipole_snr"] == pytest.approx(97.5)
+    assert set(soft_all.flags) == {
+        "SOFT_CHANCE_BLEND_PRIOR",
+        "SOFT_GAIA_EB_VARIABILITY",
+        "SOFT_GAIA_NSS_ORBIT",
+        "SOFT_GAIA_ROTATION_MODULATION",
+        "SOFT_GAIA_RUWE_ELEVATED",
+        "SOFT_OPT_PEAK_IN_6AS",
+        "SOFT_RESID_DIPOLE_P95",
+        "SOFT_SED_MIMIC_BINARY",
+        "SOFT_SED_MIMIC_HOTDOG",
+        "SOFT_SIMBAD_ACTIVE_OTYPE",
+    }
+
+    # 3. NSS two-body orbit and acceleration report at ANY RUWE (fixing old RUWE >= 1.4 gate).
+    nss_low_ruwe = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="nss_low",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            gaia_ruwe=1.02,
+            gaia_nss_acceleration_astro=True,
+        )
+    )
+    assert nss_low_ruwe.passed is True
+    assert nss_low_ruwe.triggered_mimic is False
+    assert nss_low_ruwe.flags == ["SOFT_GAIA_NSS_ORBIT"]
+
+    # 4. SOFT_CHANCE_BLEND_PRIOR is suppressed when excess / err < 3.0.
+    low_snr_exc = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="low_snr",
+            excess_flux_mjy=0.05,
+            excess_flux_err_mjy=0.03,
+            excess_band="W3",
+            calibrated_veto_mode=True,
+        )
+    )
+    assert low_snr_exc.flags == []
+    assert low_snr_exc.metrics["p_chance_blend"] == 0.0
+
+    # 5. Bipolar dipole BELOW G-bin p95 is NOT blindly discarded or flagged.
+    below_p95 = evaluate_blend_prior(
+        BlendInput(
+            candidate_id="dip_ok",
+            excess_flux_mjy=5.0,
+            calibrated_veto_mode=True,
+            gaia_g_mag=11.5,
+            residual_dipole_ratio=0.95,
+            residual_peak_snr=15.0,
+            residual_dipole_g_bins=[
+                ResidualDipoleGBin(g_min=10.0, g_max=13.0, p95_peak_snr=30.0),
+            ],
+        )
+    )
+    assert below_p95.passed is True
+    assert below_p95.triggered_mimic is False
+    assert "SOFT_RESID_DIPOLE_P95" not in below_p95.flags
+
+
+def test_calibrated_blend_falsifier_cutout_integration(tmp_path: Path) -> None:
+    cand = CandidateRecord(candidate_id="cal_cutout", ra_deg=10.0, dec_deg=20.0)
+    (tmp_path / "blend.json").write_text(
+        json.dumps(
+            {
+                "excess_flux_mjy": 5.0,
+                "calibrated_veto_mode": True,
+                "residual_dipole_control_p95": 15.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Optical stamp (96x96 at 0.262"/px) with a 10% companion at 3.9" (15 px).
+    ix = np.arange(96)[None, :]
+    iy = np.arange(96)[:, None]
+    noise = (((7 * ix + 13 * iy) % 11) - 5).astype(np.float64)
+    opt = (
+        gaussian_image(47.5, 47.5, 1000.0, background=100.0, side=96)
+        + gaussian_image(62.5, 47.5, 120.0, background=0.0, side=96)
+        + noise
+    )
+    write_fits_fz(tmp_path / "ls_dr10.fits.fz", np.rint(opt).astype(np.int32))
+    # Residual stamp with strong bipolar Tractor dipole exceeding p95 = 15.
+    resid = (
+        noise
+        + gaussian_image(49.5, 47.5, 140.0, background=0.0, side=96, sigma=1.4)
+        - gaussian_image(45.5, 47.5, 130.0, background=0.0, side=96, sigma=1.4)
+    )
+    write_fits_fz(tmp_path / "ls_dr10_resid.fits.fz", np.rint(resid).astype(np.int32))
+
+    out = HotDogBlendFalsifier().run(cand, tmp_path)
+    assert out.passed is True
+    assert out.triggered_mimic is False
+    assert "SOFT_OPT_PEAK_IN_6AS" in out.flags
+    assert "SOFT_RESID_DIPOLE_P95" in out.flags
+    assert 0.7 <= out.metrics["residual_dipole_ratio"] <= 1.2

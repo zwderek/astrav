@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 from astropy.io import fits
 from astropy.wcs import WCS
+from pydantic import BaseModel, ConfigDict, Field
 
 from astrav.core.ports import ArtifactStore, SandboxRunner
 from astrav.core.schemas import (
@@ -28,20 +29,39 @@ from astrav.guardrails import (
     BLEND_FILE,
     CUTOUT_SUFFIX,
     PHOTOMETRY_FILE,
+    VARIABILITY_FILE,
 )
 from astrav.guardrails.astrometry import (
     AstrometryPayload,
     EpochPropagationInput,
     propagate_epoch,
 )
-from astrav.guardrails.cutouts import MAX_CUTOUT_SIDE_PX, load_cutout
-from astrav.guardrails.photometry import convert_magnitude_point
+from astrav.guardrails.blends import BlendInput
+from astrav.guardrails.cutouts import (
+    DEFAULT_OPTICAL_MIN_FLUX_RATIO,
+    DEFAULT_OPTICAL_OUTER_RADIUS_ARCSEC,
+    MAX_CUTOUT_SIDE_PX,
+    detect_optical_secondary_peaks,
+    infer_pixel_scale_arcsec,
+    is_radio_band,
+    load_cutout,
+)
+from astrav.guardrails.photometry import (
+    MAG_TO_FLUX_ERR_FACTOR,
+    ColorLocusTable,
+    convert_magnitude_point,
+    score_color_locus_excess,
+)
+from astrav.guardrails.variability import VariabilityPayload
+from astrav.pipeline.calibration import CalibrationReference, load_calibration_reference
 from astrav.stores.artifacts import LocalArtifactStore, _uri_to_local_path
 from astrav.surveys.builtin.legacy import TIER_RESOLUTION_ARCSEC
 from astrav.surveys.http_archive import has_fits_magic
 
 COVERAGE_FILE = "coverage.json"
 SUB_SOURCE_HEALTH_FILE = "sub_source_health.json"
+SUB_SOURCE_HEALTH_GATE_FILE = "sub_source_health_gate.json"
+DEFAULT_MAX_SUB_SOURCE_FAILURE_RATE = 0.20
 
 ALL_MODALITIES: tuple[str, ...] = (
     "astrometry",
@@ -541,6 +561,237 @@ def _resolve_verified_deblending_resolution(
     return 1.1
 
 
+def _resolve_candidate_bp_rp(
+    candidate: CandidateRecord,
+    payloads_by_plugin: Mapping[str, Mapping[str, Any]],
+) -> float | None:
+    gaia_rec = _first_record(payloads_by_plugin.get("gaia_dr4"))
+    bp_rp = _finite_float(gaia_rec.get("bp_rp"))
+    if bp_rp is None:
+        bp_rp = _finite_float(candidate.metadata.get("bp_rp"))
+    if bp_rp is not None and -1.0 <= bp_rp <= 6.0:
+        return bp_rp
+    return None
+
+
+def _resolve_candidate_g_mag(
+    candidate: CandidateRecord,
+    payloads_by_plugin: Mapping[str, Mapping[str, Any]],
+) -> float | None:
+    gaia_rec = _first_record(payloads_by_plugin.get("gaia_dr4"))
+    g_mag = _finite_float(gaia_rec.get("phot_g_mean_mag"))
+    if g_mag is None:
+        g_mag = _finite_float(candidate.metadata.get("phot_g_mean_mag"))
+    if g_mag is not None and -5.0 <= g_mag <= 30.0:
+        return g_mag
+    return None
+
+
+def _normalize_wise_ph_qual(raw_val: Any) -> str | None:
+    if not isinstance(raw_val, str):
+        return None
+    cleaned = raw_val.strip().upper()
+    return cleaned if len(cleaned) == 4 else None
+
+
+def _extract_simbad_otype(vet_rec: Mapping[str, Any], meta: Mapping[str, Any]) -> str | None:
+    otypes = _as_list(vet_rec.get("simbad_otypes"))
+    tokens: list[str] = [str(item).strip() for item in otypes if str(item).strip()]
+    if not tokens:
+        simbad = _as_dict(vet_rec.get("simbad"))
+        for match in _as_list(simbad.get("matches")):
+            if isinstance(match, Mapping):
+                ot = str(match.get("otype") or match.get("otype_txt") or "").strip()
+                if ot and ot not in tokens:
+                    tokens.append(ot)
+    if not tokens:
+        direct = vet_rec.get("simbad_otype") or meta.get("simbad_otype")
+        if isinstance(direct, str) and direct.strip():
+            tokens.append(direct.strip())
+    if not tokens:
+        return None
+    acc: list[str] = []
+    cur_len = 0
+    for tok in tokens:
+        add_len = len(tok) if not acc else len(tok) + 1
+        if cur_len + add_len > 64:
+            break
+        acc.append(tok)
+        cur_len += add_len
+    return "|".join(acc) if acc else tokens[0][:64]
+
+
+def _is_optical_cutout_band_name(band: str) -> bool:
+    low = band.strip().lower()
+    if "resid" in low or is_radio_band(low):
+        return False
+    wise_tokens = ("wise", "unwise", "allwise", "neowise", "w1", "w2", "w3", "w4")
+    return not any(tok == low or tok in low.split("_") or "wise" in low for tok in wise_tokens)
+
+
+def _compute_calibrated_excess_diagnostics(
+    candidate: CandidateRecord,
+    phot_points: Sequence[Mapping[str, Any]],
+    *,
+    bp_rp: float | None,
+    color_locus: ColorLocusTable,
+) -> dict[str, Any]:
+    """Compute band-specific calibrated IR excess flux, error, SNR, and W3 excess SNR."""
+    locus_res = score_color_locus_excess(
+        phot_points,
+        bp_rp=bp_rp,
+        color_locus=color_locus,
+    )
+    obs_by_band: dict[str, tuple[float, float]] = {}
+    for pt in phot_points:
+        b_name = str(pt.get("band", "")).strip().upper()
+        f_val = _finite_float(pt.get("flux_mjy"))
+        e_val = _finite_float(pt.get("flux_err_mjy"))
+        if b_name and f_val is not None and f_val > 0.0 and e_val is not None and e_val > 0.0:
+            obs_by_band[b_name] = (f_val, e_val)
+
+    out: dict[str, Any] = {}
+    if locus_res.w3_excess_snr is not None and math.isfinite(locus_res.w3_excess_snr):
+        out["w3_excess_snr"] = round(float(locus_res.w3_excess_snr), 6)
+
+    if locus_res.bp_rp is None or not locus_res.phot_expected_flux_mjy:
+        exc_mjy, has_exc = _estimate_excess_flux_mjy(candidate, phot_points)
+        out["excess_flux_mjy"] = exc_mjy
+        out["has_measured_excess"] = has_exc
+        return out
+
+    knot = color_locus.interpolate(locus_res.bp_rp)
+    band_candidates: list[tuple[str, float, float, float]] = []
+    for canon, short_band, loc_sig in (
+        ("WISE_W3", "W3", knot.w1_w3_sigma),
+        ("WISE_W4", "W4", knot.w1_w3_sigma),
+        ("WISE_W2", "W2", knot.ks_w2_sigma),
+        ("WISE_W1", "W1", knot.ks_w1_sigma),
+    ):
+        if canon not in obs_by_band or canon not in locus_res.phot_expected_flux_mjy:
+            continue
+        obs_f, obs_e = obs_by_band[canon]
+        phot_f = float(locus_res.phot_expected_flux_mjy[canon])
+        exc_f = obs_f - phot_f
+        phot_e = phot_f * MAG_TO_FLUX_ERR_FACTOR * loc_sig
+        tot_e = max(1.0e-6, math.hypot(obs_e, phot_e))
+        snr = exc_f / tot_e
+        band_candidates.append((short_band, exc_f, tot_e, snr))
+
+    if not band_candidates:
+        exc_mjy, has_exc = _estimate_excess_flux_mjy(candidate, phot_points)
+        out["excess_flux_mjy"] = exc_mjy
+        out["has_measured_excess"] = has_exc
+        return out
+
+    chosen = next(
+        (item for item in band_candidates if item[3] >= 3.0 and item[1] >= 1.0e-4),
+        None,
+    )
+    if chosen is None:
+        chosen = max(band_candidates, key=lambda item: item[3])
+
+    short_band, exc_f, tot_e, snr = chosen
+    has_exc = exc_f >= 1.0e-4
+    clamped_flux = min(max(1.0e-6, round(max(exc_f, 1.0e-6), 6)), 1.0e7)
+    out.update(
+        {
+            "excess_flux_mjy": clamped_flux,
+            "has_measured_excess": has_exc,
+            "excess_flux_err_mjy": round(tot_e, 6),
+            "excess_snr": round(snr, 6),
+            "excess_band": short_band,
+        }
+    )
+    return out
+
+
+def _build_variability_payload(
+    candidate: CandidateRecord,
+    payloads_by_plugin: Mapping[str, Mapping[str, Any]],
+    *,
+    calibration_ref: CalibrationReference | None = None,
+) -> dict[str, Any] | None:
+    """Build optional Plane B ``variability.json`` from NEOWISE, Gaia DR4, and frozen controls."""
+    meta = candidate.metadata
+    gaia_rec = _first_record(payloads_by_plugin.get("gaia_dr4"))
+    neo_rec = _first_record(payloads_by_plugin.get("neowise"))
+    lc_stats = _as_dict(neo_rec.get("lightcurve_stats"))
+
+    raw_var: dict[str, Any] = {}
+
+    stetson_j = _finite_float(neo_rec.get("stetson_j_w1_w2"))
+    if stetson_j is None:
+        stetson_j = _finite_float(lc_stats.get("stetson_j_w1_w2"))
+    if stetson_j is not None:
+        raw_var["stetson_j_w1_w2"] = round(stetson_j, 6)
+
+    w1_slope = _finite_float(neo_rec.get("w1_slope_mag_yr"))
+    if w1_slope is None:
+        w1_slope = _finite_float(lc_stats.get("w1_slope_mag_yr"))
+    if w1_slope is not None:
+        raw_var["w1_slope_mag_yr"] = round(w1_slope, 6)
+
+    w2_slope = _finite_float(neo_rec.get("w2_slope_mag_yr"))
+    if w2_slope is None:
+        w2_slope = _finite_float(lc_stats.get("w2_slope_mag_yr"))
+    if w2_slope is not None:
+        raw_var["w2_slope_mag_yr"] = round(w2_slope, 6)
+
+    baseline = _finite_float(lc_stats.get("baseline_years"))
+    if baseline is None:
+        baseline = _finite_float(neo_rec.get("baseline_years"))
+    if baseline is not None and 0.0 <= baseline <= 50.0:
+        raw_var["baseline_years"] = round(baseline, 4)
+
+    n_clean = _finite_int(lc_stats.get("n_epochs_clean"))
+    if n_clean is None:
+        n_clean = _finite_int(neo_rec.get("n_epochs_clean"))
+    if n_clean is not None and n_clean >= 0:
+        raw_var["n_epochs_clean"] = n_clean
+
+    n_paired = _finite_int(lc_stats.get("n_paired_epochs"))
+    if n_paired is None:
+        n_paired = _finite_int(neo_rec.get("n_paired_epochs"))
+    if n_paired is not None and n_paired >= 0:
+        raw_var["n_paired_epochs"] = n_paired
+
+    raw_gflag = gaia_rec.get("gaia_phot_variable_flag") or gaia_rec.get("phot_variable_flag")
+    if isinstance(raw_gflag, str) and raw_gflag.strip():
+        raw_var["gaia_phot_variable_flag"] = raw_gflag.strip()[:64]
+
+    if "has_vari_eclipsing_binary" in gaia_rec:
+        raw_var["gaia_vari_eclipsing_binary"] = bool(gaia_rec["has_vari_eclipsing_binary"])
+    elif "gaia_vari_eclipsing_binary" in gaia_rec:
+        raw_var["gaia_vari_eclipsing_binary"] = bool(gaia_rec["gaia_vari_eclipsing_binary"])
+
+    if "has_vari_rotation_modulation" in gaia_rec:
+        raw_var["gaia_vari_rotation_modulation"] = bool(gaia_rec["has_vari_rotation_modulation"])
+    elif "gaia_vari_rotation_modulation" in gaia_rec:
+        raw_var["gaia_vari_rotation_modulation"] = bool(gaia_rec["gaia_vari_rotation_modulation"])
+
+    for vw_bool_key in ("varwise_is_eb",):
+        if vw_bool_key in neo_rec and neo_rec[vw_bool_key] is not None:
+            raw_var[vw_bool_key] = bool(neo_rec[vw_bool_key])
+        elif vw_bool_key in meta and meta[vw_bool_key] is not None:
+            raw_var[vw_bool_key] = bool(meta[vw_bool_key])
+
+    vw_cls = neo_rec.get("varwise_class") or meta.get("varwise_class")
+    if isinstance(vw_cls, str) and vw_cls.strip():
+        raw_var["varwise_class"] = vw_cls.strip()[:64]
+
+    if not raw_var and calibration_ref is None:
+        return None
+
+    if calibration_ref is not None:
+        raw_var["control_ref"] = calibration_ref.variability_control_ref.model_dump(
+            mode="json", exclude_none=True
+        )
+
+    validated = VariabilityPayload.model_validate(raw_var)
+    return validated.model_dump(mode="json", exclude_none=True)
+
+
 def _build_blend_payload(
     candidate: CandidateRecord,
     payloads_by_plugin: Mapping[str, dict[str, Any]],
@@ -548,6 +799,9 @@ def _build_blend_payload(
     astrometry_dict: Mapping[str, Any],
     *,
     verified_deblending_resolution_arcsec: float | None = None,
+    calibration_ref: CalibrationReference | None = None,
+    staged_band_scales: Mapping[str, float] | None = None,
+    cand_in: Path | None = None,
 ) -> dict[str, Any]:
     """Build Plane B ``blend.json`` mapping Gaia, NEOWISE, Legacy, and Radio diagnostics."""
     meta = candidate.metadata
@@ -556,6 +810,7 @@ def _build_blend_payload(
     neo_rec = _first_record(payloads_by_plugin.get("neowise"))
     allwise = _as_dict(neo_rec.get("allwise"))
     rad_rec = _first_record(payloads_by_plugin.get("radio_cutout"))
+    vet_rec = _first_record(payloads_by_plugin.get("vetting"))
 
     n_gaia_neighbors = _finite_int(gaia_rec.get("neighbor_count_3arcsec"))
     if n_gaia_neighbors is None:
@@ -670,6 +925,102 @@ def _build_blend_payload(
     if "radio_detected_5sigma" in rad_rec:
         blend["radio_agn_detected"] = bool(rad_rec["radio_detected_5sigma"])
 
+    if calibration_ref is not None:
+        blend["calibrated_veto_mode"] = True
+        bp_rp = _resolve_candidate_bp_rp(candidate, payloads_by_plugin)
+        blend.update(
+            _compute_calibrated_excess_diagnostics(
+                candidate,
+                phot_points,
+                bp_rp=bp_rp,
+                color_locus=calibration_ref.color_locus,
+            )
+        )
+        ph_qual = _normalize_wise_ph_qual(
+            neo_rec.get("ph_qual") or allwise.get("ph_qual") or meta.get("ph_qual")
+        )
+        if ph_qual is not None:
+            blend["wise_ph_qual"] = ph_qual
+
+        g_mag = _resolve_candidate_g_mag(candidate, payloads_by_plugin)
+        if g_mag is not None:
+            blend["gaia_g_mag"] = round(g_mag, 6)
+
+        if "gaia_nss_two_body_orbit" not in blend:
+            if "gaia_nss_two_body_orbit" in gaia_rec:
+                blend["gaia_nss_two_body_orbit"] = bool(gaia_rec["gaia_nss_two_body_orbit"])
+            elif gaia_rec:
+                blend["gaia_nss_two_body_orbit"] = False
+
+        if "has_nss_acceleration_astro" in gaia_rec:
+            blend["gaia_nss_acceleration_astro"] = bool(gaia_rec["has_nss_acceleration_astro"])
+        elif "gaia_nss_acceleration_astro" in gaia_rec:
+            blend["gaia_nss_acceleration_astro"] = bool(gaia_rec["gaia_nss_acceleration_astro"])
+        elif gaia_rec:
+            blend["gaia_nss_acceleration_astro"] = False
+
+        if "has_vari_rotation_modulation" in gaia_rec:
+            blend["gaia_vari_rotation_modulation"] = bool(gaia_rec["has_vari_rotation_modulation"])
+        elif "gaia_vari_rotation_modulation" in gaia_rec:
+            blend["gaia_vari_rotation_modulation"] = bool(gaia_rec["gaia_vari_rotation_modulation"])
+        elif gaia_rec:
+            blend["gaia_vari_rotation_modulation"] = False
+
+        if "has_vari_eclipsing_binary" in gaia_rec:
+            blend["gaia_vari_eclipsing_binary"] = bool(gaia_rec["has_vari_eclipsing_binary"])
+        elif "gaia_vari_eclipsing_binary" in gaia_rec:
+            blend["gaia_vari_eclipsing_binary"] = bool(gaia_rec["gaia_vari_eclipsing_binary"])
+        elif gaia_rec:
+            blend["gaia_vari_eclipsing_binary"] = False
+
+        simbad_otype = _extract_simbad_otype(vet_rec, meta)
+        if simbad_otype is not None:
+            blend["simbad_otype"] = simbad_otype
+
+        blend["residual_dipole_g_bins"] = [
+            b.model_dump(mode="json") for b in calibration_ref.residual_dipole_g_bins
+        ]
+
+        scales = dict(staged_band_scales or {})
+        opt_band_scales = {
+            b: sc
+            for b, sc in scales.items()
+            if _is_optical_cutout_band_name(b) and 0.0 < sc <= 30.0
+        }
+        resid_scales = [sc for b, sc in scales.items() if "resid" in b.lower() and 0.0 < sc <= 30.0]
+        if opt_band_scales:
+            blend["optical_pixel_scale_arcsec"] = round(min(opt_band_scales.values()), 6)
+            distinct_opt_scales = {round(sc, 4) for sc in opt_band_scales.values()}
+            if len(distinct_opt_scales) > 1 and cand_in is not None:
+                opt_results = []
+                for b_name, b_scale in sorted(opt_band_scales.items()):
+                    cut_path = cand_in / f"{b_name}{CUTOUT_SUFFIX}"
+                    if cut_path.is_file():
+                        opt_results.append(
+                            detect_optical_secondary_peaks(
+                                load_cutout(cut_path),
+                                max_radius_arcsec=DEFAULT_OPTICAL_OUTER_RADIUS_ARCSEC,
+                                pixel_scale_arcsec=b_scale,
+                                min_flux_ratio=DEFAULT_OPTICAL_MIN_FLUX_RATIO,
+                            )
+                        )
+                if opt_results:
+                    blend["optical_secondary_peaks_in_6as"] = max(
+                        (r.n_peaks for r in opt_results), default=0
+                    )
+                    blend["optical_secondary_max_flux_ratio"] = round(
+                        max((r.max_flux_ratio for r in opt_results), default=0.0), 6
+                    )
+                    offsets = [
+                        r.min_offset_arcsec for r in opt_results if r.min_offset_arcsec is not None
+                    ]
+                    if offsets:
+                        blend["optical_secondary_min_offset_arcsec"] = round(min(offsets), 6)
+        if resid_scales:
+            blend["residual_pixel_scale_arcsec"] = round(min(resid_scales), 6)
+
+        BlendInput.model_validate({"candidate_id": candidate.candidate_id, **blend})
+
     return blend
 
 
@@ -741,10 +1092,12 @@ def _stage_cutout_fits_fz(
     *,
     band: str,
     candidate: CandidateRecord,
-) -> bool:
+) -> float | None:
     """Convert or copy ``src_path`` into a valid 2-D ``<= 256 x 256`` ``.fits.fz`` cutout."""
     if not src_path.is_file() or not has_fits_magic(src_path):
-        return False
+        return None
+
+    inferred_scale = infer_pixel_scale_arcsec(band, src_path)
 
     # Fast path: pre-staged .fits.fz files that already pass Plane B load_cutout invariants.
     if src_path.name.endswith(CUTOUT_SUFFIX):
@@ -752,13 +1105,13 @@ def _stage_cutout_fits_fz(
             arr = load_cutout(src_path)
             if np.any(np.isfinite(arr)):
                 shutil.copy2(src_path, dst_path)
-                return True
+                return inferred_scale
         except Exception:
             pass
 
     raw_data, raw_header = _read_first_fits_array(src_path)
     if raw_data is None:
-        return False
+        return None
 
     plane = raw_data
     while plane.ndim > 2 and plane.shape[0] == 1:
@@ -770,7 +1123,7 @@ def _stage_cutout_fits_fz(
             warnings.simplefilter("ignore", category=RuntimeWarning)
             plane = np.nanmean(plane, axis=0)
     if plane.ndim != 2 or plane.size == 0 or not np.any(np.isfinite(plane)):
-        return False
+        return None
 
     cropped = _crop_2d_around_target(plane, raw_header, candidate)
     out_arr = np.ascontiguousarray(cropped, dtype=np.float32)
@@ -778,6 +1131,8 @@ def _stage_cutout_fits_fz(
     hdr = fits.Header()
     hdr["BAND"] = band[:68]
     hdr["CANDID"] = candidate.candidate_id[:68]
+    if math.isfinite(inferred_scale) and 0.0 < inferred_scale <= 30.0:
+        hdr["PIXSCALE"] = round(inferred_scale, 6)
     comp = fits.CompImageHDU(
         data=out_arr,
         header=hdr,
@@ -786,7 +1141,7 @@ def _stage_cutout_fits_fz(
     )
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     fits.HDUList([fits.PrimaryHDU(), comp]).writeto(dst_path, overwrite=True, checksum=False)
-    return True
+    return inferred_scale
 
 
 def _strip_cutout_stem(name: str, candidate_id: str) -> str:
@@ -853,10 +1208,10 @@ def _stage_candidate_cutouts(
     payloads_by_plugin: Mapping[str, dict[str, Any]],
     artifact_store: ArtifactStore,
     run_id: str,
-) -> set[str]:
-    """Stage all multi-survey FITS/FITS.FZ cutouts into ``cand_in`` and return staged band names."""
+) -> dict[str, float]:
+    """Stage all multi-survey FITS/FITS.FZ cutouts into ``cand_in`` and return ``{band: scale}``."""
     staged_sources: set[str] = set()
-    staged_bands: set[str] = set()
+    staged_band_scales: dict[str, float] = {}
 
     for plugin_name in SURVEY_STAGE_ORDER:
         payload = payloads_by_plugin.get(plugin_name)
@@ -891,12 +1246,13 @@ def _stage_candidate_cutouts(
                 band = _resolve_band_for_artifact(
                     plugin_name, str(art_key), rec, candidate.candidate_id
                 )
-                if band in staged_bands:
+                if band in staged_band_scales:
                     continue
                 dst = cand_in / f"{band}{CUTOUT_SUFFIX}"
-                if _stage_cutout_fits_fz(resolved_src, dst, band=band, candidate=candidate):
+                pixscale = _stage_cutout_fits_fz(resolved_src, dst, band=band, candidate=candidate)
+                if pixscale is not None:
                     staged_sources.add(source_key)
-                    staged_bands.add(band)
+                    staged_band_scales[band] = pixscale
                 continue
 
             if art_ref in staged_sources:
@@ -910,15 +1266,16 @@ def _stage_candidate_cutouts(
             band = _resolve_band_for_artifact(
                 plugin_name, str(art_key), rec, candidate.candidate_id
             )
-            if band in staged_bands:
+            if band in staged_band_scales:
                 continue
             dst = cand_in / f"{band}{CUTOUT_SUFFIX}"
             tmp_src = cand_in / f".remote_{band}.fits.tmp"
             try:
                 tmp_src.write_bytes(artifact_store.read_bytes(art_ref))
-                if _stage_cutout_fits_fz(tmp_src, dst, band=band, candidate=candidate):
+                pixscale = _stage_cutout_fits_fz(tmp_src, dst, band=band, candidate=candidate)
+                if pixscale is not None:
                     staged_sources.add(art_ref)
-                    staged_bands.add(band)
+                    staged_band_scales[band] = pixscale
             finally:
                 tmp_src.unlink(missing_ok=True)
 
@@ -936,13 +1293,14 @@ def _stage_candidate_cutouts(
                 if source_key in staged_sources:
                     continue
                 band = _strip_cutout_stem(raw_fits.name, candidate.candidate_id)
-                if not band or band in staged_bands:
+                if not band or band in staged_band_scales:
                     continue
                 dst = cand_in / f"{band}{CUTOUT_SUFFIX}"
-                if _stage_cutout_fits_fz(resolved_src, dst, band=band, candidate=candidate):
+                pixscale = _stage_cutout_fits_fz(resolved_src, dst, band=band, candidate=candidate)
+                if pixscale is not None:
                     staged_sources.add(source_key)
-                    staged_bands.add(band)
-    return staged_bands
+                    staged_band_scales[band] = pixscale
+    return staged_band_scales
 
 
 def evaluate_modality_coverage(
@@ -1140,6 +1498,188 @@ def summarize_sub_source_health(
     return summary
 
 
+_IGNORED_DISABLED_STATUS_STRINGS: frozenset[str] = frozenset(
+    {"NOT_RUN", "SKIPPED_GATE", "DISABLED"}
+)
+
+
+class SubSourceHealthReport(BaseModel):
+    """Active sub-source health gate result across enabled archives."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    passed: bool
+    max_failure_rate: float = Field(ge=0.0, le=1.0)
+    enabled_sources: dict[str, float] = Field(default_factory=dict)
+    failing_sources: dict[str, float] = Field(default_factory=dict)
+    ignored_not_run_sources: list[str] = Field(default_factory=list)
+    overall_enabled_requests: int = Field(ge=0)
+    overall_enabled_failures: int = Field(ge=0)
+    overall_failure_rate: float = Field(ge=0.0, le=1.0)
+
+
+class SubSourceHealthGateError(RuntimeError):
+    """Raised when an enabled sub-source exceeds ``max_failure_rate``."""
+
+    def __init__(self, report: SubSourceHealthReport) -> None:
+        details = ", ".join(
+            f"{src}={rate:.1%}" for src, rate in sorted(report.failing_sources.items())
+        )
+        msg = (
+            f"Sub-source health gate failed (threshold <= {report.max_failure_rate:.1%}): "
+            f"{details or f'overall={report.overall_failure_rate:.1%}'}"
+        )
+        super().__init__(msg)
+        self.report = report
+
+
+def _is_precomputed_health_summary(payload_items: Any) -> bool:
+    if not isinstance(payload_items, Mapping) or not payload_items:
+        return False
+    return all(
+        isinstance(v, Mapping)
+        and ("failure_rate" in v or "NOT_RUN" in v or any(st in v for st in _ALL_STATUS_KEYS))
+        and "records" not in v
+        and "survey_name" not in v
+        for v in payload_items.values()
+    )
+
+
+def check_sub_source_health(
+    payload_items: Mapping[str, Any] | Sequence[Any],
+    *,
+    max_failure_rate: float = DEFAULT_MAX_SUB_SOURCE_FAILURE_RATE,
+    min_attempts: int = 1,
+    raise_on_failure: bool = False,
+) -> SubSourceHealthReport:
+    """Enforce ``<= max_failure_rate`` across enabled sub-sources, ignoring ``NOT_RUN``."""
+    if not (0.0 <= max_failure_rate <= 1.0) or not math.isfinite(max_failure_rate):
+        msg = f"max_failure_rate must be in [0, 1], got {max_failure_rate!r}."
+        raise ValueError(msg)
+    if min_attempts < 1:
+        msg = f"min_attempts must be >= 1, got {min_attempts!r}."
+        raise ValueError(msg)
+
+    active_totals: dict[str, int] = {}
+    failure_counts: dict[str, int] = {}
+    not_run_counts: dict[str, int] = {}
+
+    if _is_precomputed_health_summary(payload_items) and isinstance(payload_items, Mapping):
+        for source_key, info in payload_items.items():
+            if not isinstance(info, Mapping):
+                continue
+            key = str(source_key)
+            nr = _finite_int(info.get("NOT_RUN")) or 0
+            if nr > 0:
+                not_run_counts[key] = nr
+            if any(st in info for st in _ALL_STATUS_KEYS):
+                tot = sum(_finite_int(info.get(st)) or 0 for st in _ALL_STATUS_KEYS)
+                fails = sum(_finite_int(info.get(st)) or 0 for st in _UNVERIFIED_STATUS_STRINGS)
+            else:
+                raw_tot = _finite_int(info.get("total")) or 0
+                tot = max(0, raw_tot - nr)
+                raw_fail = _finite_int(info.get("failure_count"))
+                if raw_fail is not None:
+                    fails = raw_fail
+                else:
+                    rate_val = _finite_float(info.get("failure_rate")) or 0.0
+                    fails = round(rate_val * tot)
+            active_totals[key] = tot
+            failure_counts[key] = min(max(0, fails), tot)
+    else:
+
+        def _record(source_key: str, raw_status: Any) -> None:
+            s_val = (
+                raw_status.value if isinstance(raw_status, FetchStatus) else str(raw_status or "")
+            )
+            s_clean = s_val.strip().upper()
+            if s_clean in _IGNORED_DISABLED_STATUS_STRINGS:
+                not_run_counts[source_key] = not_run_counts.get(source_key, 0) + 1
+                active_totals.setdefault(source_key, 0)
+                failure_counts.setdefault(source_key, 0)
+                return
+            if s_clean not in _VALID_FETCH_STATUSES:
+                return
+            active_totals[source_key] = active_totals.get(source_key, 0) + 1
+            if s_clean in _UNVERIFIED_STATUS_STRINGS:
+                failure_counts[source_key] = failure_counts.get(source_key, 0) + 1
+            else:
+                failure_counts.setdefault(source_key, 0)
+
+        def _consume(default_name: str, item: Any) -> None:
+            raw_dict = (
+                item.model_dump(mode="json")
+                if isinstance(item, SurveyPayload)
+                else (dict(item) if isinstance(item, Mapping) else None)
+            )
+            if raw_dict is None:
+                return
+            plugin_name = str(raw_dict.get("survey_name") or default_name).strip() or default_name
+            if "status" in raw_dict:
+                _record(plugin_name, raw_dict.get("status"))
+            rec = _first_record(raw_dict)
+            for tier_name, tier_st in _as_dict(rec.get("tier_statuses")).items():
+                _record(f"{plugin_name}.{tier_name}", tier_st)
+            for srv_name, srv_info in _as_dict(rec.get("per_survey")).items():
+                if isinstance(srv_info, Mapping):
+                    _record(f"{plugin_name}.{srv_name}", srv_info.get("status"))
+            for sub_name, sub_st in _as_dict(rec.get("sub_statuses")).items():
+                _record(f"{plugin_name}.{sub_name}", sub_st)
+
+        entries: Sequence[Any] = (
+            list(payload_items.values()) if isinstance(payload_items, Mapping) else payload_items
+        )
+        for elem in entries:
+            if isinstance(elem, SurveyPayload):
+                _consume(elem.survey_name, elem)
+            elif (
+                isinstance(elem, Mapping)
+                and "status" in elem
+                and ("survey_name" in elem or "records" in elem)
+            ):
+                _consume(str(elem.get("survey_name") or "unknown"), elem)
+            elif isinstance(elem, Mapping):
+                for p_name, p_payload in elem.items():
+                    _consume(str(p_name), p_payload)
+
+    enabled_sources: dict[str, float] = {}
+    failing_sources: dict[str, float] = {}
+    ignored_not_run: list[str] = []
+    overall_req = 0
+    overall_fail = 0
+
+    for key in sorted(set(active_totals) | set(not_run_counts)):
+        tot = active_totals.get(key, 0)
+        fails = failure_counts.get(key, 0)
+        if tot == 0:
+            ignored_not_run.append(key)
+            continue
+        overall_req += tot
+        overall_fail += fails
+        if tot < min_attempts:
+            continue
+        rate = round(fails / tot, 6)
+        enabled_sources[key] = rate
+        if rate > max_failure_rate:
+            failing_sources[key] = rate
+
+    overall_rate = round(overall_fail / overall_req, 6) if overall_req > 0 else 0.0
+    passed = (len(failing_sources) == 0) and (overall_rate <= max_failure_rate)
+    report = SubSourceHealthReport(
+        passed=passed,
+        max_failure_rate=max_failure_rate,
+        enabled_sources=enabled_sources,
+        failing_sources=failing_sources,
+        ignored_not_run_sources=ignored_not_run,
+        overall_enabled_requests=overall_req,
+        overall_enabled_failures=overall_fail,
+        overall_failure_rate=overall_rate,
+    )
+    if not passed and raise_on_failure:
+        raise SubSourceHealthGateError(report)
+    return report
+
+
 def _enrich_candidate_metadata(
     candidate: CandidateRecord,
     payloads_by_plugin: Mapping[str, dict[str, Any]],
@@ -1163,7 +1703,23 @@ def _enrich_candidate_metadata(
 
     neo_rec = _first_record(payloads_by_plugin.get("neowise"))
     vet_rec = _first_record(payloads_by_plugin.get("vetting"))
-    if not survey_statuses and not modality_coverage and not neo_rec and not vet_rec:
+    leg_rec = _first_record(payloads_by_plugin.get("legacy_dr10"))
+    has_euclid_meta = any(
+        k in leg_rec
+        for k in (
+            "euclid_vis_det",
+            "euclid_mer_count",
+            "euclid_mer_neighbor_within_1p5arcsec",
+            "euclid_mosaic_obs_id",
+        )
+    )
+    if (
+        not survey_statuses
+        and not modality_coverage
+        and not neo_rec
+        and not vet_rec
+        and not has_euclid_meta
+    ):
         return candidate
 
     meta = dict(candidate.metadata)
@@ -1171,6 +1727,17 @@ def _enrich_candidate_metadata(
         meta["survey_statuses"] = survey_statuses
     if modality_coverage:
         meta["modality_coverage"] = {str(k): str(v) for k, v in modality_coverage.items()}
+    if has_euclid_meta:
+        meta["euclid_summary"] = {
+            "best_tier": leg_rec.get("best_tier"),
+            "euclid_vis_det": leg_rec.get("euclid_vis_det"),
+            "euclid_mer_count": _finite_int(leg_rec.get("euclid_mer_count")) or 0,
+            "euclid_mer_nearest_arcsec": _finite_float(leg_rec.get("euclid_mer_nearest_arcsec")),
+            "euclid_mer_neighbor_within_1p5arcsec": bool(
+                leg_rec.get("euclid_mer_neighbor_within_1p5arcsec", False)
+            ),
+            "euclid_mosaic_obs_id": leg_rec.get("euclid_mosaic_obs_id"),
+        }
 
     if neo_rec:
         variability: dict[str, Any] = {}
@@ -1219,12 +1786,18 @@ def stage_plane_b_batch(
     input_dir: Path,
     output_dir: Path,
     falsifiers: list[str] | None = None,
+    calibration_ref: CalibrationReference | Mapping[str, Any] | str | Path | None = None,
+    enforce_health_gate: bool = False,
+    max_sub_source_failure_rate: float = DEFAULT_MAX_SUB_SOURCE_FAILURE_RATE,
 ) -> SandboxBatchRequest:
     """Convert harvested Plane A raw artifacts into the Plane B ``astrav-sandbox`` layout."""
     input_dir = input_dir.resolve()
     output_dir = output_dir.resolve()
     input_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
+    resolved_cal_ref = (
+        load_calibration_reference(calibration_ref) if calibration_ref is not None else None
+    )
 
     staged_candidates: list[CandidateRecord] = []
     payloads_by_candidate: dict[str, dict[str, dict[str, Any]]] = {}
@@ -1239,9 +1812,10 @@ def stage_plane_b_batch(
                 payloads_by_plugin[plugin] = payload
         payloads_by_candidate[cand.candidate_id] = payloads_by_plugin
 
-        staged_bands = _stage_candidate_cutouts(
+        staged_band_scales = _stage_candidate_cutouts(
             cand, cand_in, payloads_by_plugin, artifact_store, run_id
         )
+        staged_bands = set(staged_band_scales)
         leg_rec = _first_record(payloads_by_plugin.get("legacy_dr10"))
         verified_deblend_res = _resolve_verified_deblending_resolution(leg_rec, staged_bands)
 
@@ -1252,6 +1826,12 @@ def stage_plane_b_batch(
                 "compare_mimic_models": len(phot_points) >= 5,
                 "photometry": phot_points,
             }
+            if resolved_cal_ref is not None:
+                phot_payload["calibration_mode"] = True
+                phot_payload["color_locus"] = resolved_cal_ref.color_locus.model_dump(mode="json")
+                bp_rp = _resolve_candidate_bp_rp(cand, payloads_by_plugin)
+                if bp_rp is not None:
+                    phot_payload["bp_rp"] = round(bp_rp, 6)
             phot_path.write_text(
                 json.dumps(phot_payload, allow_nan=False, sort_keys=True, indent=2) + "\n",
                 encoding="utf-8",
@@ -1273,11 +1853,27 @@ def stage_plane_b_batch(
                 phot_points,
                 astrometry_dict,
                 verified_deblending_resolution_arcsec=verified_deblend_res,
+                calibration_ref=resolved_cal_ref,
+                staged_band_scales=staged_band_scales,
+                cand_in=cand_in,
             )
             blend_path.write_text(
                 json.dumps(blend_payload, allow_nan=False, sort_keys=True, indent=2) + "\n",
                 encoding="utf-8",
             )
+
+        var_path = cand_in / VARIABILITY_FILE
+        if not var_path.exists():
+            var_payload = _build_variability_payload(
+                cand,
+                payloads_by_plugin,
+                calibration_ref=resolved_cal_ref,
+            )
+            if var_payload is not None:
+                var_path.write_text(
+                    json.dumps(var_payload, allow_nan=False, sort_keys=True, indent=2) + "\n",
+                    encoding="utf-8",
+                )
 
         coverage_doc = evaluate_modality_coverage(
             candidate=cand,
@@ -1304,6 +1900,16 @@ def stage_plane_b_batch(
     if payloads_by_candidate:
         health_doc = summarize_sub_source_health(payloads_by_candidate)
         artifact_store.write_json(run_id, SUB_SOURCE_HEALTH_FILE, health_doc)
+        health_gate_report = check_sub_source_health(
+            payloads_by_candidate,
+            max_failure_rate=max_sub_source_failure_rate,
+            raise_on_failure=enforce_health_gate,
+        )
+        artifact_store.write_json(
+            run_id,
+            SUB_SOURCE_HEALTH_GATE_FILE,
+            health_gate_report.model_dump(mode="json"),
+        )
 
     request = SandboxBatchRequest(
         run_id=run_id,

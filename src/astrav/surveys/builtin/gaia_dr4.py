@@ -20,6 +20,10 @@ DATAMODEL_STANDARD = "STANDARD"
 DR3_NEIGHBOURHOOD_TABLE = "gaiadr4.dr3_neighbourhood"
 GAIA_DR4_SOURCE_TABLE = "gaiadr4.gaia_source"
 GAIA_DR4_NSS_TABLE = "gaiadr4.nss_two_body_orbit"
+GAIA_DR4_NSS_ACCEL_TABLE = "gaiadr4.nss_acceleration_astro"
+GAIA_DR4_VARI_SUMMARY_TABLE = "gaiadr4.vari_summary"
+GAIA_DR4_VARI_EB_TABLE = "gaiadr4.vari_eclipsing_binary"
+GAIA_DR4_VARI_ROT_TABLE = "gaiadr4.vari_rotation_modulation"
 GAIA_DR3_SOURCE_TABLE = "gaiadr3.gaia_source"
 GAIA_DR3_NSS_TABLE = "gaiadr3.nss_two_body_orbit"
 GAIA_LOGIN_ENDPOINT = "https://gea.esac.esa.int/tap-server/login"
@@ -235,6 +239,16 @@ def build_dr3_upload_votable(candidates: Sequence[CandidateRecord]) -> str:
     )
 
 
+def _parse_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int | float):
+        return bool(val)
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "t", "1", "yes")
+    return False
+
+
 def _merge_nss_fields(rec: dict[str, Any], nss_row: dict[str, Any] | None) -> dict[str, Any]:
     out = dict(rec)
     if nss_row:
@@ -248,19 +262,142 @@ def _merge_nss_fields(rec: dict[str, Any], nss_row: dict[str, Any] | None) -> di
     return out
 
 
+def _merge_nss_accel_fields(
+    rec: dict[str, Any],
+    nss_accel_row: dict[str, Any] | None,
+) -> dict[str, Any]:
+    out = dict(rec)
+    if nss_accel_row:
+        out["nss_accel_solution_type"] = nss_accel_row.get(
+            "nss_accel_solution_type"
+        ) or nss_accel_row.get("solution_type")
+        out["nss_accel_significance"] = _parse_finite_float(
+            nss_accel_row.get("nss_accel_significance") or nss_accel_row.get("significance")
+        )
+        out["nss_accel_ra"] = _parse_finite_float(
+            nss_accel_row.get("nss_accel_ra") or nss_accel_row.get("acceleration_ra")
+        )
+        out["nss_accel_dec"] = _parse_finite_float(
+            nss_accel_row.get("nss_accel_dec") or nss_accel_row.get("acceleration_dec")
+        )
+    return out
+
+
+def _merge_variability_fields(
+    rec: dict[str, Any],
+    *,
+    vari_summary_row: dict[str, Any] | None = None,
+    vari_eb_row: dict[str, Any] | None = None,
+    vari_rot_row: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    out = dict(rec)
+    raw_flag = out.get("phot_variable_flag") or out.get("gaia_phot_variable_flag")
+    flag_str = str(raw_flag).strip() if raw_flag not in (None, "") else None
+    out["gaia_phot_variable_flag"] = flag_str
+
+    best_cls = out.get("phot_variable_best_class") or out.get("gaia_phot_variable_best_class")
+    out["gaia_phot_variable_best_class"] = (
+        str(best_cls).strip() if best_cls not in (None, "") else None
+    )
+    out["gaia_phot_variable_score"] = _parse_finite_float(
+        out.get("phot_variable_score")
+        if "phot_variable_score" in out
+        else out.get("gaia_phot_variable_score")
+    )
+
+    has_summary = bool(vari_summary_row)
+    out["has_vari_summary"] = has_summary
+    if vari_summary_row:
+        out["vari_num_selected_g_fov"] = _parse_int(vari_summary_row.get("num_selected_g_fov"))
+        out["vari_std_dev_mag_g_fov"] = _parse_finite_float(
+            vari_summary_row.get("std_dev_mag_g_fov")
+        )
+        out["vari_range_mag_g_fov"] = _parse_finite_float(vari_summary_row.get("range_mag_g_fov"))
+        out["vari_stetson_mag_g_fov"] = _parse_finite_float(
+            vari_summary_row.get("stetson_mag_g_fov")
+        )
+    else:
+        out.setdefault("vari_num_selected_g_fov", None)
+        out.setdefault("vari_std_dev_mag_g_fov", None)
+        out.setdefault("vari_range_mag_g_fov", None)
+        out.setdefault("vari_stetson_mag_g_fov", None)
+
+    in_eb = (
+        _parse_bool(vari_summary_row.get("in_vari_eclipsing_binary")) if vari_summary_row else False
+    )
+    has_eb = bool(vari_eb_row) or in_eb or _parse_bool(out.get("has_vari_eclipsing_binary"))
+    out["has_vari_eclipsing_binary"] = has_eb
+    if vari_eb_row:
+        freq = _parse_finite_float(vari_eb_row.get("frequency"))
+        out["vari_eb_frequency"] = freq
+        out["vari_eb_period_days"] = (1.0 / freq) if (freq is not None and freq > 0.0) else None
+        mt = vari_eb_row.get("model_type")
+        out["vari_eb_model_type"] = str(mt).strip() if mt not in (None, "") else None
+        out["vari_eb_classification_score"] = _parse_finite_float(
+            vari_eb_row.get("classification_score")
+        )
+    else:
+        out.setdefault("vari_eb_frequency", None)
+        out.setdefault("vari_eb_period_days", None)
+        out.setdefault("vari_eb_model_type", None)
+        out.setdefault("vari_eb_classification_score", None)
+
+    in_rot = (
+        _parse_bool(vari_summary_row.get("in_vari_rotation_modulation"))
+        if vari_summary_row
+        else False
+    )
+    has_rot = bool(vari_rot_row) or in_rot or _parse_bool(out.get("has_vari_rotation_modulation"))
+    out["has_vari_rotation_modulation"] = has_rot
+    if vari_rot_row:
+        out["vari_rot_period_days"] = _parse_finite_float(
+            vari_rot_row.get("best_rotation_period") or vari_rot_row.get("vari_rot_period_days")
+        )
+        out["vari_rot_period_fap"] = _parse_finite_float(
+            vari_rot_row.get("best_rotation_period_fap")
+        )
+        out["vari_rot_activity_index_g"] = _parse_finite_float(
+            vari_rot_row.get("max_activity_index_g")
+        )
+    else:
+        out.setdefault("vari_rot_period_days", None)
+        out.setdefault("vari_rot_period_fap", None)
+        out.setdefault("vari_rot_activity_index_g", None)
+    return out
+
+
 def _enrich_primary_record(
     rec: dict[str, Any],
     *,
     nss_row: dict[str, Any] | None = None,
+    nss_accel_row: dict[str, Any] | None = None,
+    vari_summary_row: dict[str, Any] | None = None,
+    vari_eb_row: dict[str, Any] | None = None,
+    vari_rot_row: dict[str, Any] | None = None,
     neighbor_metrics: dict[str, Any] | None = None,
     use_dr3_fallback: bool = False,
 ) -> dict[str, Any]:
     out = _merge_nss_fields(rec, nss_row)
+    out = _merge_nss_accel_fields(out, nss_accel_row)
+    out = _merge_variability_fields(
+        out,
+        vari_summary_row=vari_summary_row,
+        vari_eb_row=vari_eb_row,
+        vari_rot_row=vari_rot_row,
+    )
     excess = compute_bp_rp_excess_factor(out)
     if excess is not None:
         out["phot_bp_rp_excess_factor"] = excess
     nss_type = out.get("nss_solution_type") or out.get("solution_type")
     out["has_nss_two_body_orbit"] = bool(nss_type not in (None, ""))
+    accel_type = out.get("nss_accel_solution_type")
+    accel_sig = _parse_finite_float(out.get("nss_accel_significance"))
+    out["has_nss_acceleration_astro"] = bool(
+        nss_accel_row is not None
+        or accel_type not in (None, "")
+        or accel_sig is not None
+        or _parse_bool(out.get("has_nss_acceleration_astro"))
+    )
     out["gaia_release"] = "gaiadr3_dev_fallback" if use_dr3_fallback else "gaiadr4"
     if neighbor_metrics:
         out.update(neighbor_metrics)
@@ -283,6 +420,7 @@ class GaiaDr4SurveyPlugin:
         use_dr3_fallback: bool = False,
         fetch_neighbors: bool = True,
         fetch_nss: bool = True,
+        fetch_variability: bool = True,
         auto_authenticate: bool = True,
         env_path: str | Path | None = ".env",
         max_concurrent_jobs: int = MAX_GAIA_CONCURRENT_SLOTS,
@@ -303,6 +441,7 @@ class GaiaDr4SurveyPlugin:
         self.use_dr3_fallback = use_dr3_fallback
         self.fetch_neighbors = fetch_neighbors
         self.fetch_nss = fetch_nss
+        self.fetch_variability = fetch_variability
         self.auto_authenticate = auto_authenticate
         self.env_path = env_path
         self.max_concurrent_jobs = max_concurrent_jobs
@@ -315,10 +454,14 @@ class GaiaDr4SurveyPlugin:
 
     def _phot_columns(self) -> str:
         if self.use_dr3_fallback:
-            return "g.phot_g_mean_mag, g.phot_g_mean_flux, g.bp_rp, g.phot_bp_rp_excess_factor"
+            return (
+                "g.phot_g_mean_mag, g.phot_g_mean_flux, g.bp_rp, "
+                "g.phot_bp_rp_excess_factor, g.phot_variable_flag"
+            )
         return (
             "g.phot_g_mean_mag, g.phot_g_mean_flux, g.phot_bp_mean_flux, "
-            "g.phot_rp_mean_flux, g.bp_rp"
+            "g.phot_rp_mean_flux, g.bp_rp, g.phot_variable_flag, "
+            "g.phot_variable_best_class, g.phot_variable_score"
         )
 
     def _source_columns(self) -> str:
@@ -371,6 +514,49 @@ class GaiaDr4SurveyPlugin:
             "nss.significance AS nss_significance, nss.semi_major_axis AS nss_semi_major_axis "
             f"FROM {self._nss_table()} AS nss "
             f"WHERE nss.source_id IN ({id_list})"
+        )
+
+    def build_nss_acceleration_by_ids_adql(self, source_ids: Sequence[int]) -> str:
+        """Build indexed ``nss_acceleration_astro`` lookup for one or more DR4 source IDs."""
+        id_list = ", ".join(str(int(sid)) for sid in source_ids)
+        return (
+            "SELECT acc.source_id, acc.solution_type AS nss_accel_solution_type, "
+            "acc.significance AS nss_accel_significance, "
+            "acc.acceleration_ra AS nss_accel_ra, acc.acceleration_dec AS nss_accel_dec, "
+            "acc.gof, acc.ruwe "
+            f"FROM {GAIA_DR4_NSS_ACCEL_TABLE} AS acc "
+            f"WHERE acc.source_id IN ({id_list})"
+        )
+
+    def build_vari_summary_by_ids_adql(self, source_ids: Sequence[int]) -> str:
+        """Build indexed ``gaiadr4.vari_summary`` lookup for one or more DR4 source IDs."""
+        id_list = ", ".join(str(int(sid)) for sid in source_ids)
+        return (
+            "SELECT vs.source_id, vs.num_selected_g_fov, vs.std_dev_mag_g_fov, "
+            "vs.range_mag_g_fov, vs.stetson_mag_g_fov, "
+            "vs.in_vari_eclipsing_binary, vs.in_vari_rotation_modulation "
+            f"FROM {GAIA_DR4_VARI_SUMMARY_TABLE} AS vs "
+            f"WHERE vs.source_id IN ({id_list})"
+        )
+
+    def build_vari_eb_by_ids_adql(self, source_ids: Sequence[int]) -> str:
+        """Build indexed ``gaiadr4.vari_eclipsing_binary`` lookup for one or more DR4 source IDs."""
+        id_list = ", ".join(str(int(sid)) for sid in source_ids)
+        return (
+            "SELECT eb.source_id, eb.frequency, eb.model_type, "
+            "eb.sample_classification, eb.classification_score "
+            f"FROM {GAIA_DR4_VARI_EB_TABLE} AS eb "
+            f"WHERE eb.source_id IN ({id_list})"
+        )
+
+    def build_vari_rotation_by_ids_adql(self, source_ids: Sequence[int]) -> str:
+        """Build indexed ``gaiadr4.vari_rotation_modulation`` lookup for DR4 source IDs."""
+        id_list = ", ".join(str(int(sid)) for sid in source_ids)
+        return (
+            "SELECT rot.source_id, rot.best_rotation_period, rot.best_rotation_period_fap, "
+            "rot.max_activity_index_g, rot.num_segments "
+            f"FROM {GAIA_DR4_VARI_ROT_TABLE} AS rot "
+            f"WHERE rot.source_id IN ({id_list})"
         )
 
     def build_neighbors_adql(self, ra_deg: float, dec_deg: float) -> str:
@@ -464,7 +650,12 @@ class GaiaDr4SurveyPlugin:
                 has_source_cols = any(
                     k in best for k in ("ruwe", "phot_g_mean_mag", "ra", "observation_time")
                 )
-                if has_source_cols and not self.fetch_nss and not self.fetch_neighbors:
+                if (
+                    has_source_cols
+                    and not self.fetch_nss
+                    and not self.fetch_neighbors
+                    and not self.fetch_variability
+                ):
                     primary_payload = nb_lookup.model_copy(update={"records": ranked})
                 else:
                     dr4_id = _parse_int(best.get("dr4_source_id") or best.get("source_id"))
@@ -518,6 +709,10 @@ class GaiaDr4SurveyPlugin:
             warnings.append("gaia_dr4_obmt_ns_bug_corrected")
 
         nss_row: dict[str, Any] | None = None
+        nss_accel_row: dict[str, Any] | None = None
+        vari_summary_row: dict[str, Any] | None = None
+        vari_eb_row: dict[str, Any] | None = None
+        vari_rot_row: dict[str, Any] | None = None
         neighbor_metrics: dict[str, Any] | None = None
 
         if status == FetchStatus.OK and corrected_records:
@@ -542,6 +737,52 @@ class GaiaDr4SurveyPlugin:
                     )
                 )
                 task_names.append("nss")
+                if not self.use_dr3_fallback and "nss_accel_solution_type" not in primary:
+                    tasks.append(
+                        client.query_tap(
+                            f"{self.name}_nss_accel",
+                            self.host,
+                            GAIA_DR4_TAP_ENDPOINT,
+                            self.build_nss_acceleration_by_ids_adql([t_sid]),
+                            candidate_id=candidate.candidate_id,
+                            maxrec=self.maxrec,
+                        )
+                    )
+                    task_names.append("nss_accel")
+            if self.fetch_variability and t_sid is not None and not self.use_dr3_fallback:
+                tasks.append(
+                    client.query_tap(
+                        f"{self.name}_vari_summary",
+                        self.host,
+                        GAIA_DR4_TAP_ENDPOINT,
+                        self.build_vari_summary_by_ids_adql([t_sid]),
+                        candidate_id=candidate.candidate_id,
+                        maxrec=self.maxrec,
+                    )
+                )
+                task_names.append("vari_summary")
+                tasks.append(
+                    client.query_tap(
+                        f"{self.name}_vari_eb",
+                        self.host,
+                        GAIA_DR4_TAP_ENDPOINT,
+                        self.build_vari_eb_by_ids_adql([t_sid]),
+                        candidate_id=candidate.candidate_id,
+                        maxrec=self.maxrec,
+                    )
+                )
+                task_names.append("vari_eb")
+                tasks.append(
+                    client.query_tap(
+                        f"{self.name}_vari_rot",
+                        self.host,
+                        GAIA_DR4_TAP_ENDPOINT,
+                        self.build_vari_rotation_by_ids_adql([t_sid]),
+                        candidate_id=candidate.candidate_id,
+                        maxrec=self.maxrec,
+                    )
+                )
+                task_names.append("vari_rot")
             if self.fetch_neighbors:
                 tasks.append(
                     client.query_tap(
@@ -562,6 +803,14 @@ class GaiaDr4SurveyPlugin:
                     warnings.extend(sub_payload.warnings)
                     if name == "nss" and sub_payload.records:
                         nss_row = sub_payload.records[0]
+                    elif name == "nss_accel" and sub_payload.records:
+                        nss_accel_row = sub_payload.records[0]
+                    elif name == "vari_summary" and sub_payload.records:
+                        vari_summary_row = sub_payload.records[0]
+                    elif name == "vari_eb" and sub_payload.records:
+                        vari_eb_row = sub_payload.records[0]
+                    elif name == "vari_rot" and sub_payload.records:
+                        vari_rot_row = sub_payload.records[0]
                     elif name == "neighbors" and sub_payload.status in (
                         FetchStatus.OK,
                         FetchStatus.EMPTY_VERIFIED,
@@ -581,6 +830,10 @@ class GaiaDr4SurveyPlugin:
                 _enrich_primary_record(
                     merged,
                     nss_row=nss_row if idx == 0 else None,
+                    nss_accel_row=nss_accel_row if idx == 0 else None,
+                    vari_summary_row=vari_summary_row if idx == 0 else None,
+                    vari_eb_row=vari_eb_row if idx == 0 else None,
+                    vari_rot_row=vari_rot_row if idx == 0 else None,
                     neighbor_metrics=neighbor_metrics if idx == 0 else None,
                     use_dr3_fallback=self.use_dr3_fallback,
                 )
@@ -712,6 +965,10 @@ class GaiaDr4SurveyPlugin:
         unique_sids = sorted(set(target_sid_by_cid.values()))
         source_by_sid: dict[int, dict[str, Any]] = {}
         nss_by_sid: dict[int, dict[str, Any]] = {}
+        nss_accel_by_sid: dict[int, dict[str, Any]] = {}
+        vari_summary_by_sid: dict[int, dict[str, Any]] = {}
+        vari_eb_by_sid: dict[int, dict[str, Any]] = {}
+        vari_rot_by_sid: dict[int, dict[str, Any]] = {}
         source_chunk_status: dict[int, FetchStatus] = {}
         source_chunk_sha: dict[int, str] = {}
 
@@ -734,32 +991,84 @@ class GaiaDr4SurveyPlugin:
                 if sid is not None:
                     source_by_sid[sid] = rec
 
-        async def _fetch_nss_chunk(sids: Sequence[int], idx: int) -> None:
+        async def _fetch_aux_chunk(
+            sids: Sequence[int],
+            idx: int,
+            *,
+            tag: str,
+            adql: str,
+            target_map: dict[int, dict[str, Any]],
+        ) -> None:
             async with sem:
-                p_nss = await client.query_tap(
-                    f"{self.name}_nss_batch",
+                p_aux = await client.query_tap(
+                    f"{self.name}_{tag}_batch",
                     self.host,
                     GAIA_DR4_TAP_ENDPOINT,
-                    self.build_nss_by_ids_adql(sids),
-                    candidate_id=f"nss_batch_{idx}",
+                    adql,
+                    candidate_id=f"{tag}_batch_{idx}",
                     maxrec=self.maxrec,
                 )
-            for rec in p_nss.records:
+            for rec in p_aux.records:
                 sid = _parse_int(rec.get("source_id"))
                 if sid is not None:
-                    nss_by_sid[sid] = rec
+                    target_map[sid] = rec
 
         sid_chunks = [
             unique_sids[i : i + batch_size] for i in range(0, len(unique_sids), batch_size)
         ]
         if sid_chunks:
-            src_tasks = [_fetch_source_chunk(ch, i) for i, ch in enumerate(sid_chunks)]
-            nss_tasks = (
-                [_fetch_nss_chunk(ch, i) for i, ch in enumerate(sid_chunks)]
-                if self.fetch_nss
-                else []
-            )
-            await asyncio.gather(*src_tasks, *nss_tasks)
+            chunk_tasks: list[Any] = [_fetch_source_chunk(ch, i) for i, ch in enumerate(sid_chunks)]
+            if self.fetch_nss:
+                for i, ch in enumerate(sid_chunks):
+                    chunk_tasks.append(
+                        _fetch_aux_chunk(
+                            ch,
+                            i,
+                            tag="nss",
+                            adql=self.build_nss_by_ids_adql(ch),
+                            target_map=nss_by_sid,
+                        )
+                    )
+                    if not self.use_dr3_fallback:
+                        chunk_tasks.append(
+                            _fetch_aux_chunk(
+                                ch,
+                                i,
+                                tag="nss_accel",
+                                adql=self.build_nss_acceleration_by_ids_adql(ch),
+                                target_map=nss_accel_by_sid,
+                            )
+                        )
+            if self.fetch_variability and not self.use_dr3_fallback:
+                for i, ch in enumerate(sid_chunks):
+                    chunk_tasks.append(
+                        _fetch_aux_chunk(
+                            ch,
+                            i,
+                            tag="vari_summary",
+                            adql=self.build_vari_summary_by_ids_adql(ch),
+                            target_map=vari_summary_by_sid,
+                        )
+                    )
+                    chunk_tasks.append(
+                        _fetch_aux_chunk(
+                            ch,
+                            i,
+                            tag="vari_eb",
+                            adql=self.build_vari_eb_by_ids_adql(ch),
+                            target_map=vari_eb_by_sid,
+                        )
+                    )
+                    chunk_tasks.append(
+                        _fetch_aux_chunk(
+                            ch,
+                            i,
+                            tag="vari_rot",
+                            adql=self.build_vari_rotation_by_ids_adql(ch),
+                            target_map=vari_rot_by_sid,
+                        )
+                    )
+            await asyncio.gather(*chunk_tasks)
 
         # Assemble candidate records and optionally enrich 3/10/30 arcsec neighbors concurrently.
         neighbor_by_cid: dict[str, tuple[FetchStatus, dict[str, Any] | None, list[str]]] = {}
@@ -853,10 +1162,18 @@ class GaiaDr4SurveyPlugin:
             for idx, rec in enumerate(raw_rows):
                 sid = _parse_int(rec.get("source_id") or rec.get("dr4_source_id"))
                 nss_rec = nss_by_sid.get(sid) if sid is not None else None
+                nss_accel_rec = nss_accel_by_sid.get(sid) if sid is not None else None
+                vari_sum_rec = vari_summary_by_sid.get(sid) if sid is not None else None
+                vari_eb_rec = vari_eb_by_sid.get(sid) if sid is not None else None
+                vari_rot_rec = vari_rot_by_sid.get(sid) if sid is not None else None
                 enriched.append(
                     _enrich_primary_record(
                         rec,
                         nss_row=nss_rec if idx == 0 else None,
+                        nss_accel_row=nss_accel_rec if idx == 0 else None,
+                        vari_summary_row=vari_sum_rec if idx == 0 else None,
+                        vari_eb_row=vari_eb_rec if idx == 0 else None,
+                        vari_rot_row=vari_rot_rec if idx == 0 else None,
                         neighbor_metrics=nb_metrics if idx == 0 else None,
                         use_dr3_fallback=self.use_dr3_fallback,
                     )

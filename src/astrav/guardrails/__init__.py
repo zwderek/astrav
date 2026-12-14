@@ -39,6 +39,7 @@ BATCH_MANIFEST_FILE = "batch.json"
 ASTROMETRY_FILE = "astrometry.json"
 PHOTOMETRY_FILE = "photometry.json"
 BLEND_FILE = "blend.json"
+VARIABILITY_FILE = "variability.json"
 CUTOUT_SUFFIX = ".fits.fz"
 DEFAULT_CUTOUT_BANDS: tuple[str, ...] = ("wise_w1", "wise_w3", "wise_w4")
 EVIDENCE_PACKET_FILE = "evidence_packet.json"
@@ -70,5 +71,6 @@ __all__ = [
     "PLANE_B_FORBIDDEN_ROOTS",
     "RESULT_FILE",
     "SHA256SUMS_NAME",
+    "VARIABILITY_FILE",
     "cutout_filename",
 ]
