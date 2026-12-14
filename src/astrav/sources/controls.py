@@ -84,14 +84,6 @@ def _extract_feature_triple(row: Mapping[str, Any]) -> tuple[float, float, float
     return (g_mag, bp_rp, abs_b)
 
 
-def _extract_feature_quad(row: Mapping[str, Any]) -> tuple[float, float, float, float] | None:
-    triple = _extract_feature_triple(row)
-    dec = _extract_dec(row)
-    if triple is None or dec is None:
-        return None
-    return (triple[0], triple[1], triple[2], dec)
-
-
 def _is_clean_wise_flags(row: Mapping[str, Any]) -> bool:
     """Return True when ``cc_flags == '0000'`` and ``ext_flag < 2``."""
     cc_raw = row.get("cc_flags")

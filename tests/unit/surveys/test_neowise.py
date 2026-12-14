@@ -490,3 +490,30 @@ def test_unwise_epoch_propagation_and_chromatic_centroid_shift() -> None:
     )
     assert edd_shift["unwise_w2_minus_w1_arcsec"] < 0.03
     assert edd_shift["unwise_w2_minus_w1_sigma"] < 2.0
+
+    # Valid 0.0 deg W1 coordinates without RAJ2000/DEJ2000 must not be dropped as falsy.
+    zero_coord_shift = compute_unwise_centroid_shift(
+        [
+            {
+                "objID": "0000p000o0000001",
+                "RAW1deg": 0.0,
+                "DEW1deg": 0.0,
+                "RAW2deg": 0.0,
+                "DEW2deg": 0.25 / 3600.0,
+                "XposW1": 100.0,
+                "YposW1": 100.0,
+                "XposW2": 100.0,
+                "YposW2": 100.09,
+                "e_XposW1": 0.005,
+                "e_YposW1": 0.005,
+                "e_XposW2": 0.005,
+                "e_YposW2": 0.005,
+            }
+        ],
+        ref_ra_deg=0.0,
+        ref_dec_deg=0.0,
+    )
+    assert zero_coord_shift["unwise_w1_offset_arcsec"] == pytest.approx(0.0, abs=1e-4)
+    assert zero_coord_shift["unwise_w2_offset_arcsec"] == pytest.approx(0.25, abs=1e-3)
+    assert zero_coord_shift["unwise_w2_minus_w1_arcsec"] == pytest.approx(0.25, abs=1e-3)
+    assert zero_coord_shift["unwise_w2_minus_w1_sigma"] > 5.0

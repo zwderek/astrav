@@ -1116,9 +1116,13 @@ def _build_blend_payload(
         blend["deblending_resolution_arcsec"] = round(verified_deblending_resolution_arcsec, 4)
 
     # AllWISE contamination, extension, moon, and 2-arcmin W4 cirrus diagnostics.
-    cc_flags = _normalize_wise_cc_flags(
-        neo_rec.get("cc_flags") or allwise.get("cc_flags") or meta.get("cc_flags")
-    )
+    raw_cc_val: Any = None
+    for src in (neo_rec, allwise, meta):
+        cand_cc = src.get("cc_flags")
+        if cand_cc not in (None, ""):
+            raw_cc_val = cand_cc
+            break
+    cc_flags = _normalize_wise_cc_flags(raw_cc_val)
     if cc_flags is not None:
         blend["wise_cc_flags"] = cc_flags
 

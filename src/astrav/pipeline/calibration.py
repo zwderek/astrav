@@ -174,9 +174,6 @@ def is_wise_detection(
     return ph_qual is None
 
 
-_is_wise_detection = is_wise_detection
-
-
 def _is_clean_w3_photosphere(sample: ControlCalibrationSample) -> bool:
     """Return True when ``sample`` is an unvetoed ``ph_qual[2] in ('A', 'B')`` W3 photosphere."""
     if sample.is_hard_vetoed or sample.has_sed_excess:
@@ -725,7 +722,12 @@ def _detect_raw_control_hard_veto(
     ph_qual: str | None,
 ) -> bool:
     """Return True when raw Plane A control diagnostics trigger any calibrated hard veto."""
-    raw_cc = neo_rec.get("cc_flags") or allwise.get("cc_flags") or meta.get("cc_flags")
+    raw_cc: Any = None
+    for src in (neo_rec, allwise, meta):
+        candidate_cc = src.get("cc_flags")
+        if candidate_cc not in (None, ""):
+            raw_cc = candidate_cc
+            break
     if raw_cc is not None:
         cc_text = "0000" if str(raw_cc).strip() == "0" else str(raw_cc).strip()
         if len(cc_text) == 4:

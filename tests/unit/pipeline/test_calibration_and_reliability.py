@@ -1562,3 +1562,56 @@ def test_unwise_xray_radio_5arcsec_epochs_staging_and_tier15_packet_sync(
         tier15_bytes = (run_dir / cid / "tier15_physics" / "evidence_packet.json").read_bytes()
         assert tier15_bytes == batch_bytes
     assert not stale_tier2.exists()
+
+
+def test_integer_zero_cc_flags_preserved_over_stale_metadata_fallback(tmp_path: Path) -> None:
+    """Integer ``cc_flags = 0`` in ``neowise.json`` normalizes to ``'0000'`` without fallback."""
+    art = LocalArtifactStore(tmp_path / "runs")
+    run_id = "int_zero_cc_run"
+    cand = CandidateRecord(
+        candidate_id="CTRL_CC_INT0",
+        ra_deg=45.0,
+        dec_deg=-15.0,
+        source_catalog="gaia_dr4_control_500",
+        # Stale metadata contamination flag must NOT override integer 0 in neowise.json.
+        metadata={"split": "calibrate", "cc_flags": "DDDD"},
+    )
+    art.write_json(
+        run_id,
+        "CTRL_CC_INT0/raw/gaia_dr4.json",
+        {"status": "OK", "records": [{"phot_g_mean_mag": 13.5, "bp_rp": 0.80}]},
+    )
+    art.write_json(
+        run_id,
+        "CTRL_CC_INT0/raw/neowise.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "ph_qual": "AAAU",
+                    "cc_flags": 0,
+                    "w1mpro": 12.0,
+                    "w1sigmpro": 0.023,
+                    "w2mpro": 12.02,
+                    "w2sigmpro": 0.024,
+                    "w3mpro": 11.98,
+                    "w3sigmpro": 0.060,
+                }
+            ],
+        },
+    )
+
+    samples = extract_calibration_samples([cand], art, run_id)
+    assert len(samples) == 1
+    assert samples[0].is_hard_vetoed is False
+
+    in_dir = tmp_path / "int_zero_cc_in"
+    stage_plane_b_batch(
+        run_id=run_id,
+        candidates=[cand],
+        artifact_store=art,
+        input_dir=in_dir,
+        output_dir=tmp_path / "int_zero_cc_out",
+    )
+    blend_doc = json.loads((in_dir / "CTRL_CC_INT0" / BLEND_FILE).read_text(encoding="utf-8"))
+    assert blend_doc["wise_cc_flags"] == "0000"

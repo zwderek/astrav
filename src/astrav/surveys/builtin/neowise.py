@@ -231,6 +231,18 @@ def build_unwise_vizier_params(
     }
 
 
+def _extract_unwise_w1_coords(row: Mapping[str, Any]) -> tuple[float | None, float | None]:
+    raw_ra = row.get("RAW1deg")
+    ra_w1 = _finite_float(raw_ra) if raw_ra is not None else None
+    if ra_w1 is None:
+        ra_w1 = _finite_float(row.get("RAJ2000"))
+    raw_dec = row.get("DEW1deg")
+    dec_w1 = _finite_float(raw_dec) if raw_dec is not None else None
+    if dec_w1 is None:
+        dec_w1 = _finite_float(row.get("DEJ2000"))
+    return ra_w1, dec_w1
+
+
 def compute_unwise_centroid_shift(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -241,8 +253,7 @@ def compute_unwise_centroid_shift(
     """Compute chromatic unWISE W1/W2 centroid offsets relative to epoch-2014.0 target position."""
     matches: list[tuple[int, float, Mapping[str, Any], float | None, float | None]] = []
     for row in records:
-        ra_w1 = _finite_float(row.get("RAW1deg") or row.get("RAJ2000"))
-        dec_w1 = _finite_float(row.get("DEW1deg") or row.get("DEJ2000"))
+        ra_w1, dec_w1 = _extract_unwise_w1_coords(row)
         ra_w2 = _finite_float(row.get("RAW2deg"))
         dec_w2 = _finite_float(row.get("DEW2deg"))
         w1_off = (
@@ -273,8 +284,7 @@ def compute_unwise_centroid_shift(
     matches.sort(key=lambda item: (item[0], item[1]))
     _, _, best_row, w1_off, w2_off = matches[0]
 
-    ra_w1 = _finite_float(best_row.get("RAW1deg") or best_row.get("RAJ2000"))
-    dec_w1 = _finite_float(best_row.get("DEW1deg") or best_row.get("DEJ2000"))
+    ra_w1, dec_w1 = _extract_unwise_w1_coords(best_row)
     ra_w2 = _finite_float(best_row.get("RAW2deg"))
     dec_w2 = _finite_float(best_row.get("DEW2deg"))
 
