@@ -8,7 +8,7 @@ import json
 import os
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -96,10 +96,16 @@ class SurveyClient:
         key = self._cache_dir_key()
         total = _CACHE_BYTES_BY_DIR.get(key)
         if total is None:
+            total = 0
             if self.cache_dir.exists():
-                total = sum(p.stat().st_size for p in self.cache_dir.rglob("*") if p.is_file())
-            else:
-                total = 0
+                for p in self.cache_dir.rglob("*"):
+                    if p.suffix == ".tmp":
+                        continue
+                    try:
+                        if p.is_file():
+                            total += p.stat().st_size
+                    except FileNotFoundError:
+                        continue
             _CACHE_BYTES_BY_DIR[key] = total
         return total
 
@@ -111,9 +117,18 @@ class SurveyClient:
     def _write_cache_bytes(self, path: Path, raw: bytes) -> None:
         key = self._cache_dir_key()
         total = self._ensure_cache_bytes_seeded()
-        old_size = path.stat().st_size if path.exists() else 0
+        try:
+            old_size = path.stat().st_size
+        except FileNotFoundError:
+            old_size = 0
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(raw)
+        tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+        try:
+            tmp_path.write_bytes(raw)
+            os.replace(tmp_path, path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
         new_total = max(0, total - old_size) + len(raw)
         _CACHE_BYTES_BY_DIR[key] = new_total
         if new_total > self.cache_max_bytes:
@@ -121,7 +136,10 @@ class SurveyClient:
 
     def _unlink_cache_file(self, path: Path) -> None:
         key = self._cache_dir_key()
-        old_size = path.stat().st_size if path.exists() else 0
+        try:
+            old_size = path.stat().st_size
+        except FileNotFoundError:
+            old_size = 0
         path.unlink(missing_ok=True)
         if key in _CACHE_BYTES_BY_DIR and old_size > 0:
             _CACHE_BYTES_BY_DIR[key] = max(0, _CACHE_BYTES_BY_DIR[key] - old_size)
@@ -183,23 +201,36 @@ class SurveyClient:
             _CACHE_BYTES_BY_DIR[key] = 0
             return 0
         limit = self.cache_max_bytes if max_bytes is None else max_bytes
-        files = [p for p in self.cache_dir.rglob("*") if p.is_file()]
-        files.sort(key=lambda p: p.stat().st_mtime)
-        total = sum(p.stat().st_size for p in files)
+        entries: list[tuple[float, int, Path]] = []
+        for path in self.cache_dir.rglob("*"):
+            if path.suffix == ".tmp":
+                continue
+            try:
+                if not path.is_file():
+                    continue
+                st = path.stat()
+            except FileNotFoundError:
+                continue
+            entries.append((st.st_mtime, st.st_size, path))
+        entries.sort(key=lambda item: item[0])
+        total = sum(size for _, size, _ in entries)
         removed = 0
-        for path in files:
+        for _, size, path in entries:
             if total <= limit:
                 break
-            size = path.stat().st_size
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink()
+                removed += 1
+            except FileNotFoundError:
+                pass
             total -= size
-            removed += 1
         _CACHE_BYTES_BY_DIR[key] = max(0, total)
         return removed
 
     def _touch(self, path: Path) -> None:
         now = time.time()
-        os.utime(path, (now, now))
+        with suppress(FileNotFoundError):
+            os.utime(path, (now, now))
 
     def _acquire_lease(self, host: str) -> AbstractAsyncContextManager[str]:
         if self.rate_limit_lease is not None:
@@ -222,19 +253,19 @@ class SurveyClient:
     ) -> T:
         """Run one archive request under per-host semaphore, lease, and exponential retry."""
         result = default
-        async with self._host_semaphore(host), self._acquire_lease(host):
-            retrying = AsyncRetrying(
-                stop=stop_after_attempt(max(1, self.max_retries + 1)),
-                wait=self._retry_wait_seconds,
-                retry=retry_if_exception_type(RetryableArchiveError),
-                reraise=True,
-            )
-            try:
-                async for attempt in retrying:
-                    with attempt:
+        retrying = AsyncRetrying(
+            stop=stop_after_attempt(max(1, self.max_retries + 1)),
+            wait=self._retry_wait_seconds,
+            retry=retry_if_exception_type(RetryableArchiveError),
+            reraise=True,
+        )
+        try:
+            async for attempt in retrying:
+                with attempt:
+                    async with self._host_semaphore(host), self._acquire_lease(host):
                         result = await operation()
-            except RetryableArchiveError:
-                return default
+        except RetryableArchiveError:
+            return default
         return result
 
     def _read_cached_payload(
@@ -246,8 +277,11 @@ class SurveyClient:
     ) -> SurveyPayload | None:
         if not cache_file.exists():
             return None
-        self._touch(cache_file)
-        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        try:
+            self._touch(cache_file)
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            return None
         cached["candidate_id"] = candidate_id
         cached["survey_name"] = survey_name
         return SurveyPayload.model_validate(cached)
@@ -443,7 +477,7 @@ class SurveyClient:
         timeout_s: float | None = None,
         async_mode: bool = True,
         cleanup_job: bool = True,
-        poll_interval_s: float = 0.2,
+        poll_interval_s: float = 0.5,
     ) -> SurveyPayload:
         """Execute a bounded-concurrency ``TAP_UPLOAD`` query with MAXREC guard and job cleanup."""
         votable_bytes = (

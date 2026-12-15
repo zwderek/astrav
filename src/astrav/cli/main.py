@@ -284,7 +284,11 @@ def analyze(
                 calibration_ref=loaded_cal_ref,
                 enforce_health_gate=enforce_health_gate,
             )
-            packet_by_id, _ = execute_plane_b_batch(batch_req, runtime.sandbox_runner)
+            packet_by_id, _ = execute_plane_b_batch(
+                batch_req,
+                runtime.sandbox_runner,
+                artifact_store=runtime.artifact_store,
+            )
 
             def _physics_for(
                 cand: CandidateRecord,

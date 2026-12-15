@@ -215,6 +215,9 @@ def summarize_falsification_packet(
         "delta_bic": metrics.get("sed_grid_bic.delta_bic"),
         "best_t_star_k": metrics.get("sed_grid_bic.best_t_star_k"),
         "best_t_dust_k": metrics.get("sed_grid_bic.best_t_dust_k"),
+        "best_t_disk_opt_k": metrics.get("sed_grid_bic.best_t_disk_opt_k"),
+        "excess_only_t_dust_k": metrics.get("sed_grid_bic.excess_only_t_dust_k"),
+        "l_ir_over_l_star": metrics.get("sed_grid_bic.l_ir_over_l_star"),
         "p_chance_blend": metrics.get("hotdog_blend_prior.p_chance_blend"),
         "p_blend_psf": metrics.get("hotdog_blend_prior.p_blend_psf"),
         "deblending_resolution_arcsec": metrics.get(

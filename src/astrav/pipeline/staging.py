@@ -8,7 +8,7 @@ import shutil
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from astropy.io import fits
@@ -28,18 +28,25 @@ from astrav.guardrails import (
     BATCH_MANIFEST_FILE,
     BLEND_FILE,
     CUTOUT_SUFFIX,
+    EVIDENCE_PACKET_FILE,
+    PACKETS_DIR,
     PHOTOMETRY_FILE,
     VARIABILITY_FILE,
 )
 from astrav.guardrails.astrometry import (
     AstrometryPayload,
+    BailerJonesInput,
     EpochPropagationInput,
+    estimate_distance_bailer_jones,
     propagate_epoch,
 )
 from astrav.guardrails.blends import BlendInput
+from astrav.guardrails.canonical import write_canonical_json
 from astrav.guardrails.cutouts import (
     MAX_CUTOUT_SIDE_PX,
+    has_zero_masked_core,
     infer_pixel_scale_arcsec,
+    is_radio_band,
     load_cutout,
 )
 from astrav.guardrails.photometry import (
@@ -48,8 +55,18 @@ from astrav.guardrails.photometry import (
     convert_magnitude_point,
     score_color_locus_excess,
 )
-from astrav.guardrails.variability import VariabilityPayload
-from astrav.pipeline.calibration import CalibrationReference, load_calibration_reference
+from astrav.guardrails.sed import (
+    COLD_COLLAPSE_T_DISK_MAX_K,
+    MAX_PHYSICAL_PASSIVE_L_IR_OVER_L_STAR,
+    SedInput,
+    fit_sed_grid_bic,
+)
+from astrav.guardrails.variability import DEFAULT_MAD_CLIP_SIGMA, VariabilityPayload
+from astrav.pipeline.calibration import (
+    CalibrationReference,
+    is_wise_detection,
+    load_calibration_reference,
+)
 from astrav.stores.artifacts import LocalArtifactStore, _uri_to_local_path
 from astrav.surveys.builtin.legacy import TIER_RESOLUTION_ARCSEC
 from astrav.surveys.http_archive import has_fits_magic
@@ -104,7 +121,13 @@ _STAGED_BAND_RESOLUTION_ARCSEC: dict[str, float] = {
     "nir": TIER_RESOLUTION_ARCSEC["2mass"],
 }
 _OPTICAL_EUCLID_BANDS: frozenset[str] = frozenset({*_OPTICAL_EUCLID_BAND_TO_TIER, "optical"})
+_NIR_DEBLENDING_BANDS: frozenset[str] = frozenset({"vhs_nir", "ukidss_nir"})
+_VERIFIED_DEBLENDING_BANDS: frozenset[str] = frozenset(
+    {*_OPTICAL_EUCLID_BANDS, *_NIR_DEBLENDING_BANDS}
+)
 _RADIO_BANDS: frozenset[str] = frozenset({"vlass", "racs", "lotss", "radio"})
+_PC_TO_CM = 3.085677581491367e18
+_FOUR_PI_PC2_CM2 = 4.0 * math.pi * (_PC_TO_CM**2)
 
 SURVEY_STAGE_ORDER: tuple[str, ...] = (
     "gaia_dr4",
@@ -236,15 +259,7 @@ def _flux_to_vega_mag_and_err(
     return mag, err
 
 
-def _is_wise_detection(ph_qual: str | None, band_idx: int, mag_err: float | None) -> bool:
-    """Return True when WISE band ``band_idx`` (0..3) is a real detection, not an upper limit."""
-    if mag_err is not None and mag_err > 0.0:
-        return True
-    if ph_qual is None or len(ph_qual) <= band_idx:
-        # Synthetic/unit-test payloads without ph_qual treat provided magnitudes as detections.
-        return True
-    code = ph_qual[band_idx].upper()
-    return code not in ("U", "X")
+_is_wise_detection = is_wise_detection
 
 
 def _extract_photometry_from_surveys(
@@ -539,13 +554,13 @@ def _resolve_verified_deblending_resolution(
     staged_bands: set[str],
 ) -> float | None:
     """Return deblending resolution (arcsec) computed strictly from finite staged cutouts."""
-    verified_opt = staged_bands & _OPTICAL_EUCLID_BANDS
-    if not verified_opt:
+    verified_deblend = staged_bands & _VERIFIED_DEBLENDING_BANDS
+    if not verified_deblend:
         return None
 
     band_resolutions = [
         _STAGED_BAND_RESOLUTION_ARCSEC[band]
-        for band in staged_bands
+        for band in verified_deblend
         if band in _STAGED_BAND_RESOLUTION_ARCSEC
     ]
     if band_resolutions:
@@ -616,6 +631,177 @@ def _extract_simbad_otype(vet_rec: Mapping[str, Any], meta: Mapping[str, Any]) -
         acc.append(tok)
         cur_len += add_len
     return "|".join(acc) if acc else tokens[0][:64]
+
+
+def _extract_simbad_bibcodes(
+    vet_rec: Mapping[str, Any],
+    meta: Mapping[str, Any],
+) -> list[str]:
+    simbad = _as_dict(vet_rec.get("simbad"))
+    sources = (
+        _as_list(vet_rec.get("simbad_bibcodes")),
+        _as_list(simbad.get("bibcodes")),
+        _as_list(meta.get("simbad_bibcodes")),
+    )
+    out: list[str] = []
+    seen: set[str] = set()
+    for items in sources:
+        for raw_item in items:
+            bib = str(raw_item).strip()
+            if bib and bib not in seen:
+                seen.add(bib)
+                out.append(bib)
+    return out
+
+
+def _resolve_distance_pc_from_astrometry(astrometry_dict: Mapping[str, Any]) -> float | None:
+    plx = _finite_float(astrometry_dict.get("parallax_mas"))
+    plx_err = _finite_float(astrometry_dict.get("parallax_error_mas"))
+    if plx is not None and plx_err is not None and plx_err > 0.0:
+        try:
+            est = estimate_distance_bailer_jones(
+                BailerJonesInput(
+                    parallax_mas=plx,
+                    parallax_error_mas=plx_err,
+                    r_med_geo_pc=_finite_float(astrometry_dict.get("r_med_geo_pc")),
+                    r_lo_geo_pc=_finite_float(astrometry_dict.get("r_lo_geo_pc")),
+                    r_hi_geo_pc=_finite_float(astrometry_dict.get("r_hi_geo_pc")),
+                    r_med_photogeo_pc=_finite_float(astrometry_dict.get("r_med_photogeo_pc")),
+                    r_lo_photogeo_pc=_finite_float(astrometry_dict.get("r_lo_photogeo_pc")),
+                    r_hi_photogeo_pc=_finite_float(astrometry_dict.get("r_hi_photogeo_pc")),
+                )
+            )
+            if math.isfinite(est.distance_pc) and est.distance_pc > 0.0:
+                return est.distance_pc
+        except Exception:
+            pass
+    return _first_finite_float(
+        astrometry_dict.get("r_med_photogeo_pc"),
+        astrometry_dict.get("r_med_geo_pc"),
+    )
+
+
+def _extract_xray_diagnostics(
+    vet_rec: Mapping[str, Any],
+    meta: Mapping[str, Any],
+    astrometry_dict: Mapping[str, Any],
+) -> tuple[bool | None, float | None, float | None]:
+    ero_matches = [
+        m
+        for m in _as_list(_as_dict(vet_rec.get("erosita_de_dr2")).get("matches"))
+        if isinstance(m, Mapping)
+    ]
+    xmm_matches = [
+        m
+        for m in _as_list(_as_dict(vet_rec.get("5xmm_dr15")).get("matches"))
+        if isinstance(m, Mapping)
+    ]
+
+    xray_detected: bool | None = None
+    if "xray_detected" in vet_rec and vet_rec["xray_detected"] is not None:
+        xray_detected = bool(vet_rec["xray_detected"])
+    elif "xray_detected" in meta and meta["xray_detected"] is not None:
+        xray_detected = bool(meta["xray_detected"])
+    elif ero_matches or xmm_matches:
+        xray_detected = True
+
+    det_like = _first_finite_float(vet_rec.get("xray_det_like"), meta.get("xray_det_like"))
+    if det_like is None:
+        like_candidates: list[float] = []
+        for row in ero_matches:
+            val = _first_finite_float(
+                row.get("det_like_0"),
+                row.get("DET_LIKE_0"),
+                row.get("det_like"),
+                row.get("ml_det_like"),
+            )
+            if val is not None and val >= 0.0:
+                like_candidates.append(val)
+        for row in xmm_matches:
+            val = _first_finite_float(
+                row.get("sc_det_ml"),
+                row.get("SC_DET_ML"),
+                row.get("det_ml"),
+            )
+            if val is not None and val >= 0.0:
+                like_candidates.append(val)
+        if like_candidates:
+            det_like = max(like_candidates)
+    elif det_like < 0.0:
+        det_like = None
+
+    xray_lum = _first_finite_float(vet_rec.get("xray_lum_erg_s"), meta.get("xray_lum_erg_s"))
+    if xray_lum is not None and xray_lum < 0.0:
+        xray_lum = None
+    if xray_lum is None:
+        flux_cgs = _first_finite_float(
+            vet_rec.get("xray_flux_erg_cm2_s"),
+            meta.get("xray_flux_erg_cm2_s"),
+        )
+        if flux_cgs is None:
+            flux_candidates: list[float] = []
+            for row in ero_matches:
+                val = _first_finite_float(
+                    row.get("ml_flux_1"),
+                    row.get("ML_FLUX_1"),
+                    row.get("ml_flux_0"),
+                    row.get("ML_FLUX_0"),
+                    row.get("flux"),
+                )
+                if val is not None and val > 0.0:
+                    flux_candidates.append(val)
+            for row in xmm_matches:
+                val = _first_finite_float(
+                    row.get("sc_ep_8_flux"),
+                    row.get("SC_EP_8_FLUX"),
+                    row.get("flux"),
+                )
+                if val is not None and val > 0.0:
+                    flux_candidates.append(val)
+            if flux_candidates:
+                flux_cgs = max(flux_candidates)
+        if flux_cgs is not None and flux_cgs > 0.0:
+            dist_pc = _resolve_distance_pc_from_astrometry(astrometry_dict)
+            if dist_pc is not None and dist_pc > 0.0:
+                xray_lum = _FOUR_PI_PC2_CM2 * (dist_pc**2) * flux_cgs
+
+    return (
+        xray_detected,
+        round(det_like, 6) if det_like is not None else None,
+        xray_lum
+        if (xray_lum is not None and math.isfinite(xray_lum) and xray_lum >= 0.0)
+        else None,
+    )
+
+
+def _extract_w3_minus_w4_mag(
+    neo_rec: Mapping[str, Any],
+    allwise: Mapping[str, Any],
+    meta: Mapping[str, Any],
+    ph_qual: str | None,
+) -> float | None:
+    direct = _first_finite_float(neo_rec.get("w3_minus_w4_mag"), meta.get("w3_minus_w4_mag"))
+    if direct is not None:
+        return round(direct, 6)
+    w3_mag = _first_finite_float(neo_rec.get("w3mpro"), allwise.get("w3mpro"), meta.get("w3mpro"))
+    w4_mag = _first_finite_float(neo_rec.get("w4mpro"), allwise.get("w4mpro"), meta.get("w4mpro"))
+    if w3_mag is None or w4_mag is None:
+        return None
+    w3_err = _first_finite_float(
+        allwise.get("w3sigmpro"),
+        neo_rec.get("w3sigmpro"),
+        meta.get("w3sigmpro"),
+        meta.get("w3mpro_error"),
+    )
+    w4_err = _first_finite_float(
+        allwise.get("w4sigmpro"),
+        neo_rec.get("w4sigmpro"),
+        meta.get("w4sigmpro"),
+        meta.get("w4mpro_error"),
+    )
+    if _is_wise_detection(ph_qual, 2, w3_err) and _is_wise_detection(ph_qual, 3, w4_err):
+        return round(w3_mag - w4_mag, 6)
+    return None
 
 
 _EB_VARIABLE_CLASSES: frozenset[str] = frozenset({"EB", "EA", "EW", "ECL", "ECLIPSING_BINARY"})
@@ -812,6 +998,39 @@ def _build_variability_payload(
     if vw_cls is not None:
         raw_var["varwise_class"] = vw_cls
 
+    raw_epochs = neo_rec.get("epochs")
+    if not isinstance(raw_epochs, list):
+        raw_epochs = lc_stats.get("epochs")
+    if not isinstance(raw_epochs, list):
+        raw_epochs = meta.get("neowise_epochs")
+    if isinstance(raw_epochs, list) and raw_epochs:
+        staged_epochs: list[dict[str, float]] = []
+        for ep in raw_epochs:
+            if not isinstance(ep, Mapping):
+                continue
+            mjd = _finite_float(ep.get("mjd"))
+            if mjd is None or not (40000.0 <= mjd <= 80000.0):
+                continue
+            w1_m = _finite_float(ep.get("w1_mag"))
+            w1_e = _finite_float(ep.get("w1_err"))
+            w2_m = _finite_float(ep.get("w2_mag"))
+            w2_e = _finite_float(ep.get("w2_err"))
+            has_w1 = w1_m is not None and w1_e is not None and w1_e > 0.0
+            has_w2 = w2_m is not None and w2_e is not None and w2_e > 0.0
+            if not (has_w1 or has_w2):
+                continue
+            ep_out: dict[str, float] = {"mjd": round(mjd, 5)}
+            if has_w1 and w1_m is not None and w1_e is not None:
+                ep_out["w1_mag"] = round(w1_m, 4)
+                ep_out["w1_err"] = round(w1_e, 4)
+            if has_w2 and w2_m is not None and w2_e is not None:
+                ep_out["w2_mag"] = round(w2_m, 4)
+                ep_out["w2_err"] = round(w2_e, 4)
+            staged_epochs.append(ep_out)
+        if staged_epochs:
+            raw_var["epochs"] = staged_epochs
+            raw_var["mad_clip_sigma"] = DEFAULT_MAD_CLIP_SIGMA
+
     if not raw_var and calibration_ref is None:
         return None
 
@@ -897,9 +1116,13 @@ def _build_blend_payload(
         blend["deblending_resolution_arcsec"] = round(verified_deblending_resolution_arcsec, 4)
 
     # AllWISE contamination, extension, moon, and 2-arcmin W4 cirrus diagnostics.
-    cc_flags = _normalize_wise_cc_flags(
-        neo_rec.get("cc_flags") or allwise.get("cc_flags") or meta.get("cc_flags")
-    )
+    raw_cc_val: Any = None
+    for src in (neo_rec, allwise, meta):
+        cand_cc = src.get("cc_flags")
+        if cand_cc not in (None, ""):
+            raw_cc_val = cand_cc
+            break
+    cc_flags = _normalize_wise_cc_flags(raw_cc_val)
     if cc_flags is not None:
         blend["wise_cc_flags"] = cc_flags
 
@@ -949,10 +1172,26 @@ def _build_blend_payload(
     if nb10 is not None and nb10 >= 0.0:
         blend["gaia_neighbor_10arcsec_flux_ratio"] = round(nb10, 6)
 
-    # Radio 12-arcsec peak SNR and flux density (mJy) for AUTO_MIMIC_RADIO_AGN.
+    # Radio 5-arcsec on-source and 12-arcsec peak SNR / offset diagnostics.
     radio_snr = _finite_float(rad_rec.get("peak_snr"))
     if radio_snr is not None:
         blend["radio_peak_snr"] = round(max(0.0, radio_snr), 4)
+
+    radio_offset = _first_finite_float(
+        rad_rec.get("peak_offset_arcsec"),
+        rad_rec.get("radio_peak_offset_arcsec"),
+        meta.get("radio_peak_offset_arcsec"),
+    )
+    if radio_offset is not None:
+        blend["radio_peak_offset_arcsec"] = round(max(0.0, radio_offset), 4)
+
+    radio_snr_5as = _first_finite_float(
+        rad_rec.get("peak_snr_5arcsec"),
+        rad_rec.get("radio_peak_snr_5arcsec"),
+        meta.get("radio_peak_snr_5arcsec"),
+    )
+    if radio_snr_5as is not None:
+        blend["radio_peak_snr_5arcsec"] = round(max(0.0, radio_snr_5as), 4)
 
     peak_jy = _finite_float(rad_rec.get("peak_flux_jy"))
     if peak_jy is not None:
@@ -960,6 +1199,37 @@ def _build_blend_payload(
 
     if "radio_detected_5sigma" in rad_rec:
         blend["radio_agn_detected"] = bool(rad_rec["radio_detected_5sigma"])
+
+    # Chromatic unWISE W1->W2 centroid shift and mid-IR W3-W4 color diagnostics.
+    for unwise_key in (
+        "unwise_w1_offset_arcsec",
+        "unwise_w2_offset_arcsec",
+        "unwise_w2_minus_w1_arcsec",
+        "unwise_w2_minus_w1_sigma",
+    ):
+        u_val = _first_finite_float(neo_rec.get(unwise_key), meta.get(unwise_key))
+        if u_val is not None and u_val >= 0.0:
+            blend[unwise_key] = round(u_val, 4)
+
+    ph_qual = _normalize_wise_ph_qual(
+        neo_rec.get("ph_qual") or allwise.get("ph_qual") or meta.get("ph_qual")
+    )
+    w3_w4 = _extract_w3_minus_w4_mag(neo_rec, allwise, meta, ph_qual)
+    if w3_w4 is not None:
+        blend["w3_minus_w4_mag"] = w3_w4
+
+    # Multi-archive X-ray and SIMBAD object-type diagnostics.
+    xray_det, xray_like, xray_lum = _extract_xray_diagnostics(vet_rec, meta, astrometry_dict)
+    if xray_det is not None:
+        blend["xray_detected"] = xray_det
+    if xray_like is not None:
+        blend["xray_det_like"] = xray_like
+    if xray_lum is not None:
+        blend["xray_lum_erg_s"] = xray_lum
+
+    simbad_otype = _extract_simbad_otype(vet_rec, meta)
+    if simbad_otype is not None:
+        blend["simbad_otype"] = simbad_otype
 
     if calibration_ref is not None:
         blend["calibrated_veto_mode"] = True
@@ -972,11 +1242,30 @@ def _build_blend_payload(
                 color_locus=calibration_ref.color_locus,
             )
         )
-        ph_qual = _normalize_wise_ph_qual(
-            neo_rec.get("ph_qual") or allwise.get("ph_qual") or meta.get("ph_qual")
-        )
         if ph_qual is not None:
             blend["wise_ph_qual"] = ph_qual
+
+        explicit_l_ir = _finite_float(meta.get("excess_l_ir_over_l_star"))
+        if explicit_l_ir is not None and explicit_l_ir >= 0.0:
+            blend["excess_l_ir_over_l_star"] = round(explicit_l_ir, 8)
+        elif len(phot_points) >= 3:
+            try:
+                sed_out = fit_sed_grid_bic(
+                    SedInput(
+                        candidate_id=candidate.candidate_id,
+                        photometry=[dict(pt) for pt in phot_points],
+                        compare_mimic_models=len(phot_points) >= 5,
+                        calibration_mode=True,
+                        color_locus=calibration_ref.color_locus,
+                        bp_rp=round(bp_rp, 6) if bp_rp is not None else None,
+                    )
+                )
+                sed_l_ir = _finite_float(sed_out.metrics.get("excess_only_l_ir_over_l_star"))
+                if sed_l_ir is not None and sed_l_ir >= 0.0:
+                    blend["excess_l_ir_over_l_star"] = round(sed_l_ir, 8)
+                blend["sed_excess_required"] = "EXCESS_REQUIRED" in sed_out.flags
+            except Exception:
+                pass
 
         g_mag = _resolve_candidate_g_mag(candidate, payloads_by_plugin)
         if g_mag is not None:
@@ -1034,10 +1323,6 @@ def _build_blend_payload(
             blend["euclid_mer_neighbor_within_1p5arcsec"] = bool(
                 euclid_summary["euclid_mer_neighbor_within_1p5arcsec"]
             )
-
-        simbad_otype = _extract_simbad_otype(vet_rec, meta)
-        if simbad_otype is not None:
-            blend["simbad_otype"] = simbad_otype
 
         blend["residual_dipole_g_bins"] = [
             b.model_dump(mode="json") for b in calibration_ref.residual_dipole_g_bins
@@ -1110,6 +1395,77 @@ def _read_first_fits_array(src_path: Path) -> tuple[np.ndarray | None, fits.Head
         return None, None
 
 
+def _extract_header_pixel_scale_arcsec(
+    header: fits.Header | None,
+    *,
+    band: str,
+) -> float:
+    """Resolve pixel scale [arcsec/px] from ``PIXSCALE``, ``CD``, ``PC*CDELT``, or band default."""
+    if header is not None:
+        for key in ("PIXSCALE", "SECPIX", "PIXSCAL1"):
+            val = _finite_float(header.get(key))
+            if val is not None and 0.0 < val <= 30.0:
+                return val
+
+        cd11 = _finite_float(header.get("CD1_1"))
+        cd12 = _finite_float(header.get("CD1_2")) or 0.0
+        cd21 = _finite_float(header.get("CD2_1")) or 0.0
+        cd22 = _finite_float(header.get("CD2_2"))
+        cd_scales: list[float] = []
+        if cd11 is not None:
+            sx = math.hypot(cd11, cd12) * 3600.0
+            if 0.0 < sx <= 30.0:
+                cd_scales.append(sx)
+        if cd22 is not None:
+            sy = math.hypot(cd21, cd22) * 3600.0
+            if 0.0 < sy <= 30.0:
+                cd_scales.append(sy)
+        if cd_scales:
+            return sum(cd_scales) / len(cd_scales)
+
+        has_pc = any(k in header for k in ("PC1_1", "PC1_2", "PC2_1", "PC2_2"))
+        raw_cdelt1 = _finite_float(header.get("CDELT1"))
+        raw_cdelt2 = _finite_float(header.get("CDELT2"))
+        if has_pc:
+            cdelt1 = abs(raw_cdelt1) if (raw_cdelt1 is not None and abs(raw_cdelt1) > 0.0) else 1.0
+            cdelt2 = (
+                abs(raw_cdelt2) if (raw_cdelt2 is not None and abs(raw_cdelt2) > 0.0) else cdelt1
+            )
+            pc11 = _finite_float(header.get("PC1_1"))
+            pc12 = _finite_float(header.get("PC1_2")) or 0.0
+            pc21 = _finite_float(header.get("PC2_1")) or 0.0
+            pc22 = _finite_float(header.get("PC2_2"))
+            pc_scales: list[float] = []
+            if pc11 is not None or "PC1_2" in header:
+                sx = cdelt1 * math.hypot(pc11 or 0.0, pc12) * 3600.0
+                if 0.0 < sx <= 30.0:
+                    pc_scales.append(sx)
+            if pc22 is not None or "PC2_1" in header:
+                sy = cdelt2 * math.hypot(pc21, pc22 or 0.0) * 3600.0
+                if 0.0 < sy <= 30.0:
+                    pc_scales.append(sy)
+            if pc_scales:
+                return sum(pc_scales) / len(pc_scales)
+
+        if raw_cdelt1 is not None:
+            s_cdelt = abs(raw_cdelt1) * 3600.0
+            if 0.0 < s_cdelt <= 30.0:
+                return s_cdelt
+
+    return infer_pixel_scale_arcsec(band, None)
+
+
+def _is_valid_staged_2d_cutout(image: np.ndarray, *, band: str) -> bool:
+    """Reject all-zero, all-NaN, and zero-masked-core optical/NIR/Euclid cutouts."""
+    if image.ndim != 2 or image.size == 0:
+        return False
+    finite = np.isfinite(image)
+    if not bool(np.any(finite & (image != 0.0))):
+        return False
+    low = band.strip().lower()
+    return "resid" in low or is_radio_band(low) or not has_zero_masked_core(image)
+
+
 def _stage_cutout_fits_fz(
     src_path: Path,
     dst_path: Path,
@@ -1121,21 +1477,24 @@ def _stage_cutout_fits_fz(
     if not src_path.is_file() or not has_fits_magic(src_path):
         return None
 
-    inferred_scale = infer_pixel_scale_arcsec(band, src_path)
-
-    # Fast path: pre-staged .fits.fz files that already pass Plane B load_cutout invariants.
-    if src_path.name.endswith(CUTOUT_SUFFIX):
-        try:
-            arr = load_cutout(src_path)
-            if np.any(np.isfinite(arr)):
-                shutil.copy2(src_path, dst_path)
-                return inferred_scale
-        except Exception:
-            pass
-
     raw_data, raw_header = _read_first_fits_array(src_path)
     if raw_data is None:
         return None
+
+    inferred_scale = _extract_header_pixel_scale_arcsec(raw_header, band=band)
+
+    # Fast path: pre-staged .fits.fz files that already pass Plane B invariants and carry PIXSCALE.
+    if src_path.name.endswith(CUTOUT_SUFFIX) and raw_header is not None:
+        hdr_pixscale = _finite_float(raw_header.get("PIXSCALE"))
+        if hdr_pixscale is not None and 0.0 < hdr_pixscale <= 30.0:
+            try:
+                arr = load_cutout(src_path)
+                if _is_valid_staged_2d_cutout(arr, band=band):
+                    shutil.copy2(src_path, dst_path)
+                    return hdr_pixscale
+                return None
+            except Exception:
+                pass
 
     plane = raw_data
     while plane.ndim > 2 and plane.shape[0] == 1:
@@ -1143,13 +1502,26 @@ def _stage_cutout_fits_fz(
     while plane.ndim > 3:
         plane = plane[0]
     if plane.ndim == 3:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", category=RuntimeWarning)
-            plane = np.nanmean(plane, axis=0)
+        keep_channels = [
+            idx
+            for idx in range(plane.shape[0])
+            if bool(np.any(np.isfinite(plane[idx]) & (plane[idx] != 0.0)))
+        ]
+        if not keep_channels:
+            return None
+        plane = plane[keep_channels]
+        if plane.shape[0] == 1:
+            plane = plane[0]
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", category=RuntimeWarning)
+                plane = np.nanmean(plane, axis=0)
     if plane.ndim != 2 or plane.size == 0 or not np.any(np.isfinite(plane)):
         return None
 
     cropped = _crop_2d_around_target(plane, raw_header, candidate)
+    if not _is_valid_staged_2d_cutout(cropped, band=band):
+        return None
     out_arr = np.ascontiguousarray(cropped, dtype=np.float32)
 
     hdr = fits.Header()
@@ -1374,21 +1746,29 @@ def evaluate_modality_coverage(
         else:
             modalities["photometry"] = "UNVERIFIED"
 
-    # 3. Optical / Euclid Deblending.
+    # 3. Optical / Euclid / Sub-Arcsec NIR Deblending.
     leg_payload = payloads_by_plugin.get("legacy_dr10")
     has_finite_opt = (
         bool(staged_bands & _OPTICAL_EUCLID_BANDS)
         and verified_deblending_resolution_arcsec is not None
     )
+    has_finite_nir_deblend = (
+        bool(staged_bands & _NIR_DEBLENDING_BANDS)
+        and verified_deblending_resolution_arcsec is not None
+    )
     if leg_payload is None:
-        modalities["optical_deblending"] = "EXECUTED" if has_finite_opt else "NOT_RUN"
+        modalities["optical_deblending"] = (
+            "EXECUTED" if (has_finite_opt or has_finite_nir_deblend) else "NOT_RUN"
+        )
     else:
         l_status = str(leg_payload.get("status") or "").strip().upper()
         leg_rec = _first_record(leg_payload)
         tiers_attempted = _as_list(leg_rec.get("tiers_attempted"))
         if l_status == FetchStatus.TRUNCATED_ABORT.value:
             modalities["optical_deblending"] = "UNVERIFIED"
-        elif has_finite_opt:
+        elif has_finite_opt or (
+            has_finite_nir_deblend and l_status not in _UNVERIFIED_STATUS_STRINGS
+        ):
             modalities["optical_deblending"] = "EXECUTED"
         elif (
             "tiers_attempted" in leg_rec
@@ -1683,6 +2063,8 @@ def _enrich_candidate_metadata(
     payloads_by_plugin: Mapping[str, dict[str, Any]],
     *,
     modality_coverage: Mapping[str, str] | None = None,
+    all_required_vetoes_executed: bool | None = None,
+    astrometry_dict: Mapping[str, Any] | None = None,
 ) -> CandidateRecord:
     """Attach survey statuses, modality coverage, and summaries to ``CandidateRecord``."""
     survey_statuses: dict[str, str] = {}
@@ -1700,6 +2082,8 @@ def _enrich_candidate_metadata(
             survey_statuses[plugin_name] = raw_status
 
     neo_rec = _first_record(payloads_by_plugin.get("neowise"))
+    allwise = _as_dict(neo_rec.get("allwise"))
+    rad_rec = _first_record(payloads_by_plugin.get("radio_cutout"))
     vet_rec = _first_record(payloads_by_plugin.get("vetting"))
     leg_rec = _first_record(payloads_by_plugin.get("legacy_dr10"))
     has_euclid_meta = any(
@@ -1714,7 +2098,9 @@ def _enrich_candidate_metadata(
     if (
         not survey_statuses
         and not modality_coverage
+        and all_required_vetoes_executed is None
         and not neo_rec
+        and not rad_rec
         and not vet_rec
         and not has_euclid_meta
     ):
@@ -1725,6 +2111,8 @@ def _enrich_candidate_metadata(
         meta["survey_statuses"] = survey_statuses
     if modality_coverage:
         meta["modality_coverage"] = {str(k): str(v) for k, v in modality_coverage.items()}
+    if all_required_vetoes_executed is not None:
+        meta["all_required_vetoes_executed"] = bool(all_required_vetoes_executed)
     if has_euclid_meta:
         meta["euclid_summary"] = {
             "best_tier": leg_rec.get("best_tier"),
@@ -1745,10 +2133,26 @@ def _enrich_candidate_metadata(
             "w1_slope_mag_yr",
             "w2_slope_mag_yr",
             "stetson_j_w1_w2",
+            "unwise_w1_offset_arcsec",
+            "unwise_w2_offset_arcsec",
+            "unwise_w2_minus_w1_arcsec",
+            "unwise_w2_minus_w1_sigma",
         ):
             val = _finite_float(neo_rec.get(key))
             if val is not None:
                 variability[key] = round(val, 6)
+        ph_qual = _normalize_wise_ph_qual(
+            neo_rec.get("ph_qual") or allwise.get("ph_qual") or meta.get("ph_qual")
+        )
+        w3_w4 = _extract_w3_minus_w4_mag(neo_rec, allwise, meta, ph_qual)
+        if w3_w4 is not None:
+            variability["w3_minus_w4_mag"] = w3_w4
+        n_clean = _finite_int(neo_rec.get("n_epochs_clean"))
+        if n_clean is not None:
+            variability["n_epochs_clean"] = n_clean
+        n_paired = _finite_int(neo_rec.get("n_paired_epochs"))
+        if n_paired is not None:
+            variability["n_paired_epochs"] = n_paired
         if "comotion_gate_passed" in neo_rec:
             variability["comotion_gate_passed"] = bool(neo_rec["comotion_gate_passed"])
         comotion = neo_rec.get("comotion")
@@ -1757,19 +2161,57 @@ def _enrich_candidate_metadata(
         if variability:
             meta["neowise_summary"] = variability
 
+    if rad_rec:
+        radio_summary: dict[str, Any] = {"primary_survey": rad_rec.get("primary_survey")}
+        for src_k, dst_k in (
+            ("peak_snr", "radio_peak_snr"),
+            ("peak_offset_arcsec", "radio_peak_offset_arcsec"),
+            ("peak_snr_5arcsec", "radio_peak_snr_5arcsec"),
+        ):
+            r_val = _finite_float(rad_rec.get(src_k))
+            if r_val is not None:
+                radio_summary[dst_k] = round(max(0.0, r_val), 4)
+        if "radio_detected_5sigma" in rad_rec:
+            radio_summary["radio_detected_5sigma"] = bool(rad_rec["radio_detected_5sigma"])
+        meta["radio_summary"] = radio_summary
+
     if vet_rec:
         sub_statuses = {
             str(k): str(v)
             for k, v in _as_dict(vet_rec.get("sub_statuses")).items()
             if v is not None
         }
+        simbad_otype = _extract_simbad_otype(vet_rec, meta)
+        simbad_bibcodes = _extract_simbad_bibcodes(vet_rec, meta)
+        ads_bibcodes = [
+            str(b).strip() for b in _as_list(vet_rec.get("ads_bibcodes")) if str(b).strip()
+        ]
+        all_bibcodes = sorted(
+            {
+                *ads_bibcodes,
+                *simbad_bibcodes,
+                *(str(b).strip() for b in _as_list(vet_rec.get("all_bibcodes")) if str(b).strip()),
+            }
+        )
+        xray_det, xray_like, xray_lum = _extract_xray_diagnostics(
+            vet_rec, meta, astrometry_dict or {}
+        )
+        if simbad_otype is not None:
+            meta["simbad_otype"] = simbad_otype
+        if simbad_bibcodes:
+            meta["simbad_bibcodes"] = simbad_bibcodes
         meta["vetting_summary"] = {
-            "xray_detected": bool(vet_rec.get("xray_detected", False)),
+            "xray_detected": bool(xray_det) if xray_det is not None else False,
+            "xray_det_like": xray_like,
+            "xray_lum_erg_s": xray_lum,
             "simbad_main_id": vet_rec.get("simbad_main_id"),
+            "simbad_otype": simbad_otype,
             "simbad_otypes": list(vet_rec.get("simbad_otypes") or []),
+            "simbad_bibcodes": simbad_bibcodes,
             "is_vsx_variable": bool(vet_rec.get("is_vsx_variable", False)),
             "skybot_solar_system_hit": bool(vet_rec.get("skybot_solar_system_hit", False)),
-            "ads_bibcodes": list(vet_rec.get("ads_bibcodes") or []),
+            "ads_bibcodes": ads_bibcodes,
+            "all_bibcodes": all_bibcodes,
             "sub_statuses": sub_statuses,
         }
 
@@ -1819,7 +2261,7 @@ def stage_plane_b_batch(
 
         phot_points = _extract_photometry_from_surveys(cand, payloads_by_plugin)
         phot_path = cand_in / PHOTOMETRY_FILE
-        if not phot_path.exists() and phot_points:
+        if phot_points:
             phot_payload: dict[str, Any] = {
                 "compare_mimic_models": len(phot_points) >= 5,
                 "photometry": phot_points,
@@ -1834,42 +2276,43 @@ def stage_plane_b_batch(
                 json.dumps(phot_payload, allow_nan=False, sort_keys=True, indent=2) + "\n",
                 encoding="utf-8",
             )
+        else:
+            phot_path.unlink(missing_ok=True)
 
         astrometry_dict = _build_astrometry_payload(cand, payloads_by_plugin)
         astro_path = cand_in / ASTROMETRY_FILE
-        if not astro_path.exists():
-            astro_path.write_text(
-                json.dumps(astrometry_dict, allow_nan=False, sort_keys=True, indent=2) + "\n",
-                encoding="utf-8",
-            )
+        astro_path.write_text(
+            json.dumps(astrometry_dict, allow_nan=False, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
         blend_path = cand_in / BLEND_FILE
-        if not blend_path.exists():
-            blend_payload = _build_blend_payload(
-                cand,
-                payloads_by_plugin,
-                phot_points,
-                astrometry_dict,
-                verified_deblending_resolution_arcsec=verified_deblend_res,
-                calibration_ref=resolved_cal_ref,
-            )
-            blend_path.write_text(
-                json.dumps(blend_payload, allow_nan=False, sort_keys=True, indent=2) + "\n",
-                encoding="utf-8",
-            )
+        blend_payload = _build_blend_payload(
+            cand,
+            payloads_by_plugin,
+            phot_points,
+            astrometry_dict,
+            verified_deblending_resolution_arcsec=verified_deblend_res,
+            calibration_ref=resolved_cal_ref,
+        )
+        blend_path.write_text(
+            json.dumps(blend_payload, allow_nan=False, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8",
+        )
 
         var_path = cand_in / VARIABILITY_FILE
-        if not var_path.exists():
-            var_payload = _build_variability_payload(
-                cand,
-                payloads_by_plugin,
-                calibration_ref=resolved_cal_ref,
+        var_payload = _build_variability_payload(
+            cand,
+            payloads_by_plugin,
+            calibration_ref=resolved_cal_ref,
+        )
+        if var_payload is not None:
+            var_path.write_text(
+                json.dumps(var_payload, allow_nan=False, sort_keys=True, indent=2) + "\n",
+                encoding="utf-8",
             )
-            if var_payload is not None:
-                var_path.write_text(
-                    json.dumps(var_payload, allow_nan=False, sort_keys=True, indent=2) + "\n",
-                    encoding="utf-8",
-                )
+        else:
+            var_path.unlink(missing_ok=True)
 
         coverage_doc = evaluate_modality_coverage(
             candidate=cand,
@@ -1890,6 +2333,8 @@ def stage_plane_b_batch(
                 cand,
                 payloads_by_plugin,
                 modality_coverage=coverage_doc["modalities"],
+                all_required_vetoes_executed=bool(coverage_doc["all_required_vetoes_executed"]),
+                astrometry_dict=astrometry_dict,
             )
         )
 
@@ -1918,11 +2363,221 @@ def stage_plane_b_batch(
     return request
 
 
+def _invalidate_stale_downstream_stages(cand_run_dir: Path) -> None:
+    for subdir in ("tier2_agents", "tier25_verify", "tier3_referee"):
+        target = cand_run_dir / subdir
+        if target.is_dir():
+            shutil.rmtree(target)
+
+
+def _sync_tier15_evidence_packets(
+    request: SandboxBatchRequest,
+    packets: Mapping[str, EvidencePacket],
+    *,
+    artifact_store: ArtifactStore | None = None,
+) -> None:
+    """Keep per-star ``tier15_physics/evidence_packet.json`` identical to ``sandbox_out``."""
+    out_dir = Path(request.output_dir).resolve()
+    local_run_dir: Path | None = None
+    if isinstance(artifact_store, LocalArtifactStore):
+        local_run_dir = (artifact_store.root / request.run_id).resolve()
+    elif out_dir.name == "sandbox_out":
+        local_run_dir = out_dir.parent
+
+    for cid in sorted(packets):
+        pkt = packets[cid]
+        rel = f"{cid}/tier15_physics/{EVIDENCE_PACKET_FILE}"
+        src_packet_path = out_dir / PACKETS_DIR / f"{cid}.json"
+
+        if local_run_dir is not None:
+            dst_path = local_run_dir / cid / "tier15_physics" / EVIDENCE_PACKET_FILE
+            old_bytes = dst_path.read_bytes() if dst_path.is_file() else None
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            if src_packet_path.is_file():
+                new_bytes = src_packet_path.read_bytes()
+                dst_path.write_bytes(new_bytes)
+            else:
+                write_canonical_json(dst_path, pkt.model_dump(mode="json"))
+                new_bytes = dst_path.read_bytes()
+            if old_bytes is not None and old_bytes != new_bytes:
+                _invalidate_stale_downstream_stages(local_run_dir / cid)
+        elif artifact_store is not None:
+            artifact_store.write_json(request.run_id, rel, pkt.model_dump(mode="json"))
+
+
 def execute_plane_b_batch(
     request: SandboxBatchRequest,
     runner: SandboxRunner,
+    *,
+    artifact_store: ArtifactStore | None = None,
 ) -> tuple[dict[str, EvidencePacket], str]:
-    """Run a Plane B batch via ``SandboxRunner`` and return ``(packet_map, metrics_sha256)``."""
+    """Run a Plane B batch via ``SandboxRunner`` and sync per-star ``evidence_packet.json``."""
     result = runner.run_batch(request)
     packets = {pkt.candidate.candidate_id: pkt for pkt in result.packets}
+    _sync_tier15_evidence_packets(request, packets, artifact_store=artifact_store)
     return packets, result.metrics_sha256
+
+
+CalibratedDispositionCode = Literal[
+    "HARD_VETO_MIMIC",
+    "NO_CALIBRATED_EXCESS",
+    "COLOR_LOCUS_ONLY_NO_BIC_EXCESS",
+    "SED_UNPHYSICAL_COLD_COLLAPSE",
+    "INCOMPLETE_VETO_COVERAGE",
+    "ELEVATED_RUWE_ASTROMETRIC_BLEND",
+    "K2_CLEAN_EDD_CANDIDATE",
+    "K2_VARIABLE_EDD_CANDIDATE",
+]
+
+_REQUIRED_VETO_SURVEY_PLUGINS: frozenset[str] = frozenset(
+    {"gaia_dr4", "neowise", "legacy_dr10", "radio_cutout"}
+)
+
+
+class CalibratedCandidateDisposition(BaseModel):
+    """Fail-closed calibrated disposition enforcing required veto coverage and physical dust."""
+
+    model_config = ConfigDict(frozen=True, allow_inf_nan=False)
+
+    candidate_id: str = Field(min_length=1, max_length=128)
+    disposition: CalibratedDispositionCode
+    survives_frozen_rules: bool
+    k2_static_clean: bool
+    k2_variable_clean: bool
+    is_hard_vetoed: bool
+    has_sed_excess: bool
+    has_color_locus_excess: bool
+    sed_physical_dust_valid: bool
+    all_required_vetoes_executed: bool
+    is_stetson_p99: bool
+    is_eb_non_dust: bool
+    missing_veto_modalities: list[str] = Field(default_factory=list)
+
+
+def _check_all_required_vetoes_executed(
+    packet: EvidencePacket,
+    *,
+    coverage: Mapping[str, Any] | None = None,
+) -> tuple[bool, list[str]]:
+    raw_modalities = coverage.get("modalities") if isinstance(coverage, Mapping) else None
+    if not isinstance(raw_modalities, Mapping):
+        raw_modalities = packet.candidate.metadata.get("modality_coverage")
+
+    missing: list[str] = []
+    if isinstance(raw_modalities, Mapping):
+        for modality in REQUIRED_VETO_MODALITIES:
+            state = str(raw_modalities.get(modality, "NOT_RUN")).strip().upper()
+            if state != "EXECUTED":
+                missing.append(f"{modality}:{state}")
+    else:
+        for modality in REQUIRED_VETO_MODALITIES:
+            missing.append(f"{modality}:NOT_RUN")
+
+    for plugin_name in sorted(_REQUIRED_VETO_SURVEY_PLUGINS):
+        st = packet.survey_statuses.get(plugin_name)
+        s_val = st.value if isinstance(st, FetchStatus) else str(st or "")
+        if s_val.strip().upper() in _UNVERIFIED_STATUS_STRINGS:
+            tag = f"{plugin_name}:{s_val.strip().upper()}"
+            if tag not in missing:
+                missing.append(tag)
+
+    if isinstance(coverage, Mapping) and coverage.get("all_required_vetoes_executed") is False:
+        return False, missing or ["coverage:INCOMPLETE"]
+    if packet.candidate.metadata.get("all_required_vetoes_executed") is False:
+        return False, missing or ["coverage:INCOMPLETE"]
+    return len(missing) == 0, missing
+
+
+def _check_sed_physical_dust_valid(packet: EvidencePacket) -> bool:
+    if "sed_grid_bic:EXCESS_REQUIRED" not in packet.flags:
+        return False
+    if "sed_grid_bic:SED_UNPHYSICAL_COLD_COLLAPSE" in packet.flags:
+        return False
+    metrics = packet.metrics
+    valid_flag = _finite_float(metrics.get("sed_grid_bic.sed_physical_dust_valid"))
+    if valid_flag is not None and valid_flag < 0.5:
+        return False
+    t_disk_opt = _finite_float(metrics.get("sed_grid_bic.best_t_disk_opt_k"))
+    if t_disk_opt is not None and t_disk_opt <= COLD_COLLAPSE_T_DISK_MAX_K:
+        return False
+    l_ir = _first_finite_float(
+        metrics.get("sed_grid_bic.excess_only_l_ir_over_l_star"),
+        metrics.get("sed_grid_bic.l_ir_over_l_star"),
+    )
+    if l_ir is not None and l_ir > MAX_PHYSICAL_PASSIVE_L_IR_OVER_L_STAR:
+        return False
+    if valid_flag is not None:
+        return valid_flag >= 0.5
+    return t_disk_opt is not None and l_ir is not None
+
+
+def classify_calibrated_disposition(
+    packet: EvidencePacket,
+    *,
+    coverage: Mapping[str, Any] | None = None,
+) -> CalibratedCandidateDisposition:
+    """Classify a calibrated Plane B ``EvidencePacket`` with strict fail-closed K2 gates."""
+    flags = set(packet.flags)
+    metrics = packet.metrics
+
+    is_hard_vetoed = any(res.triggered_mimic for res in packet.falsifier_results)
+    has_sed_excess = "sed_grid_bic:EXCESS_REQUIRED" in flags
+    has_color_locus_excess = "sed_grid_bic:COLOR_LOCUS_EXCESS" in flags
+    sed_physical_valid = _check_sed_physical_dust_valid(packet)
+    vetoes_ok, missing_vetoes = _check_all_required_vetoes_executed(packet, coverage=coverage)
+
+    is_stetson_p99 = (
+        "variability:VAR_STETSON_J_P99" in flags
+        or (_finite_float(metrics.get("variability.is_stetson_j_p99")) or 0.0) >= 0.5
+    )
+    is_eb_non_dust = (
+        "variability:VAR_EB_NON_DUST" in flags
+        or "hotdog_blend_prior:SOFT_GAIA_EB_VARIABILITY" in flags
+        or (_finite_float(metrics.get("variability.variability_dust_claim_vetoed")) or 0.0) >= 0.5
+    )
+
+    ruwe = _first_finite_float(
+        metrics.get("hotdog_blend_prior.gaia_ruwe"),
+        packet.candidate.metadata.get("ruwe"),
+    )
+    ipd = _first_finite_float(
+        metrics.get("hotdog_blend_prior.gaia_ipd_frac_multi_peak"),
+        packet.candidate.metadata.get("ipd_frac_multi_peak"),
+    )
+    astrometry_clean = (ruwe is None or ruwe < 1.4) and (ipd is None or ipd < 10.0)
+
+    disposition: CalibratedDispositionCode
+    k2_static_clean = False
+    k2_variable_clean = False
+    if is_hard_vetoed:
+        disposition = "HARD_VETO_MIMIC"
+    elif not has_sed_excess:
+        disposition = (
+            "COLOR_LOCUS_ONLY_NO_BIC_EXCESS" if has_color_locus_excess else "NO_CALIBRATED_EXCESS"
+        )
+    elif not sed_physical_valid:
+        disposition = "SED_UNPHYSICAL_COLD_COLLAPSE"
+    elif not vetoes_ok:
+        disposition = "INCOMPLETE_VETO_COVERAGE"
+    elif not astrometry_clean:
+        disposition = "ELEVATED_RUWE_ASTROMETRIC_BLEND"
+    else:
+        k2_static_clean = True
+        k2_variable_clean = is_stetson_p99 and (not is_eb_non_dust)
+        disposition = "K2_VARIABLE_EDD_CANDIDATE" if k2_variable_clean else "K2_CLEAN_EDD_CANDIDATE"
+
+    return CalibratedCandidateDisposition(
+        candidate_id=packet.candidate.candidate_id,
+        disposition=disposition,
+        survives_frozen_rules=k2_static_clean,
+        k2_static_clean=k2_static_clean,
+        k2_variable_clean=k2_variable_clean,
+        is_hard_vetoed=is_hard_vetoed,
+        has_sed_excess=has_sed_excess,
+        has_color_locus_excess=has_color_locus_excess,
+        sed_physical_dust_valid=sed_physical_valid,
+        all_required_vetoes_executed=vetoes_ok,
+        is_stetson_p99=is_stetson_p99,
+        is_eb_non_dust=is_eb_non_dust,
+        missing_veto_modalities=missing_vetoes,
+    )

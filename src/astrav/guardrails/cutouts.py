@@ -36,9 +36,13 @@ FloatArray = npt.NDArray[np.float64]
 
 MAX_CUTOUT_SIDE_PX = 256
 DEFAULT_RESIDUAL_SEARCH_RADIUS_PX = 45.0
+DEFAULT_RESIDUAL_CORE_MASK_RADIUS_ARCSEC = 1.5
 DEFAULT_OPTICAL_OUTER_RADIUS_ARCSEC = 6.0
+DEFAULT_OPTICAL_SATURATED_CORE_MASK_ARCSEC = 2.0
 DEFAULT_OPTICAL_MIN_FLUX_RATIO = 0.05
 DEFAULT_OPTICAL_PIXEL_SCALE_ARCSEC = 0.262
+DEFAULT_ZERO_CORE_RADIUS_PX = 3.0
+DEFAULT_ZERO_CORE_MIN_FRACTION = 0.80
 DEFAULT_BAND_PIXEL_SCALE_ARCSEC: tuple[tuple[str, float], ...] = (
     ("euclid_vis", 0.10),
     ("euclid_ie", 0.10),
@@ -204,6 +208,7 @@ class ResidualDipoleMetrics(BaseModel):
     background_std: float = Field(ge=0.0)
     radius_px: float = Field(gt=0.0)
     pixel_scale_arcsec: float = Field(gt=0.0)
+    core_mask_radius_arcsec: float = Field(default=DEFAULT_RESIDUAL_CORE_MASK_RADIUS_ARCSEC, ge=0.0)
     is_bipolar_dipole: bool
 
 
@@ -219,6 +224,7 @@ class OpticalSecondaryPeakResult(BaseModel):
     central_peak: float = Field(ge=0.0)
     outer_radius_px: float = Field(gt=0.0)
     pixel_scale_arcsec: float = Field(gt=0.0)
+    saturated_core_masked: bool = False
 
 
 def read_fits_pixel_scale_arcsec(path: Path | None) -> float | None:
@@ -331,15 +337,20 @@ def measure_residual_dipole(
     pixel_scale_arcsec: float = DEFAULT_OPTICAL_PIXEL_SCALE_ARCSEC,
     radius_px: float | None = None,
     center_xy: tuple[float, float] | None = None,
+    core_mask_radius_arcsec: float = DEFAULT_RESIDUAL_CORE_MASK_RADIUS_ARCSEC,
 ) -> ResidualDipoleMetrics:
     """Measure bipolar dipole ratio ``|neg_peak| / pos_peak`` and amplitude inside ``6\"``."""
     if pixel_scale_arcsec <= 0.0 or not math.isfinite(pixel_scale_arcsec):
         msg = f"pixel_scale_arcsec must be finite and > 0, got {pixel_scale_arcsec!r}"
         raise CutoutError(msg)
+    if core_mask_radius_arcsec < 0.0 or not math.isfinite(core_mask_radius_arcsec):
+        msg = f"core_mask_radius_arcsec must be finite and >= 0, got {core_mask_radius_arcsec!r}"
+        raise CutoutError(msg)
     r_px = float(radius_px) if radius_px is not None else float(radius_arcsec / pixel_scale_arcsec)
     if r_px <= 0.0 or not math.isfinite(r_px):
         msg = f"radius_px must be finite and > 0, got {r_px!r}"
         raise CutoutError(msg)
+    core_mask_px = float(core_mask_radius_arcsec / pixel_scale_arcsec)
 
     data = np.array(image, dtype=np.float64, copy=True)
     if data.ndim != 2 or data.size == 0:
@@ -360,6 +371,7 @@ def measure_residual_dipole(
             background_std=0.0,
             radius_px=r_px,
             pixel_scale_arcsec=pixel_scale_arcsec,
+            core_mask_radius_arcsec=core_mask_radius_arcsec,
             is_bipolar_dipole=False,
         )
     fill = float(np.median(data[finite]))
@@ -375,7 +387,12 @@ def measure_residual_dipole(
     cx, cy = center_xy if center_xy is not None else ((nx - 1) / 2.0, (ny - 1) / 2.0)
     yy, xx = np.indices(data.shape, dtype=np.float64)
     radius = np.hypot(xx - cx, yy - cy)
-    inner = residual[radius <= r_px]
+    if core_mask_px > 0.0:
+        inner = residual[(radius > core_mask_px) & (radius <= r_px)]
+        if inner.size == 0:
+            inner = residual[radius <= r_px]
+    else:
+        inner = residual[radius <= r_px]
     if inner.size == 0:
         inner = residual.ravel()
 
@@ -404,8 +421,95 @@ def measure_residual_dipole(
         background_std=max(0.0, noise),
         radius_px=r_px,
         pixel_scale_arcsec=pixel_scale_arcsec,
+        core_mask_radius_arcsec=core_mask_radius_arcsec,
         is_bipolar_dipole=is_bipolar,
     )
+
+
+def _has_saturated_optical_core(
+    raw_data: FloatArray,
+    finite: npt.NDArray[np.bool_],
+    residual: FloatArray,
+    radius: FloatArray,
+    *,
+    pixel_scale_arcsec: float,
+    noise: float,
+    peak_nsigma: float,
+    saturated_core_mask_radius_arcsec: float,
+) -> bool:
+    """Return True when the central PSF core shows saturation, zero-clipping, or a core crater."""
+    core_check_px = max(1.5, 1.5 / pixel_scale_arcsec)
+    inner_center_px = max(1.5, 0.5 / pixel_scale_arcsec)
+    sat_outer_px = max(core_check_px, saturated_core_mask_radius_arcsec / pixel_scale_arcsec)
+
+    if np.any((~finite) & (radius <= core_check_px)):
+        return True
+
+    core_region = radius <= sat_outer_px
+    region_peak = max(0.0, float(np.max(residual[core_region]))) if np.any(core_region) else 0.0
+    if region_peak <= peak_nsigma * noise:
+        return False
+
+    inner_mask = radius <= inner_center_px
+    if np.any(inner_mask) and np.any(raw_data[inner_mask] == 0.0):
+        return True
+
+    ring_mask = (radius > inner_center_px) & (radius <= sat_outer_px)
+    if np.any(inner_mask) and np.any(ring_mask):
+        ring_peak = max(0.0, float(np.max(residual[ring_mask])))
+        center_median = float(np.median(residual[inner_mask]))
+        if ring_peak > 10.0 * noise and center_median < 0.5 * ring_peak:
+            return True
+
+    plateau_mask = radius <= core_check_px
+    if np.any(plateau_mask) and region_peak > 20.0 * noise:
+        plateau_vals = residual[plateau_mask]
+        plateau_max = float(np.max(plateau_vals))
+        if (
+            plateau_max > 20.0 * noise
+            and int(np.count_nonzero(plateau_vals >= 0.999 * plateau_max)) >= 5
+        ):
+            return True
+    return False
+
+
+def has_zero_masked_core(
+    image: npt.ArrayLike,
+    *,
+    core_radius_px: float = DEFAULT_ZERO_CORE_RADIUS_PX,
+    min_zero_fraction: float = DEFAULT_ZERO_CORE_MIN_FRACTION,
+    center_xy: tuple[float, float] | None = None,
+) -> bool:
+    """Return True when the central aperture is zero-masked (e.g. a 7x7 literal 0.0 core)."""
+    if core_radius_px <= 0.0 or not math.isfinite(core_radius_px):
+        msg = f"core_radius_px must be finite and > 0, got {core_radius_px!r}"
+        raise CutoutError(msg)
+    if not (0.0 < min_zero_fraction <= 1.0) or not math.isfinite(min_zero_fraction):
+        msg = f"min_zero_fraction must be in (0, 1], got {min_zero_fraction!r}"
+        raise CutoutError(msg)
+    data = np.asarray(image, dtype=np.float64)
+    if data.ndim != 2 or data.size == 0:
+        msg = f"Cutout image must be a non-empty 2-D array, got shape {data.shape}"
+        raise CutoutError(msg)
+    ny, nx = data.shape
+    cx, cy = center_xy if center_xy is not None else ((nx - 1) / 2.0, (ny - 1) / 2.0)
+    yy, xx = np.indices(data.shape, dtype=np.float64)
+    radius = np.hypot(xx - cx, yy - cy)
+    finite = np.isfinite(data)
+    core_mask = (radius <= core_radius_px) & finite
+    n_core = int(np.count_nonzero(core_mask))
+    if n_core == 0:
+        return False
+    zero_frac = float(np.count_nonzero(data[core_mask] == 0.0)) / float(n_core)
+    if zero_frac >= min_zero_fraction:
+        return True
+    inner_mask = (radius <= min(core_radius_px, 2.0)) & finite
+    n_inner = int(np.count_nonzero(inner_mask))
+    if n_inner >= 9:
+        inner_zero_frac = float(np.count_nonzero(data[inner_mask] == 0.0)) / float(n_inner)
+        if inner_zero_frac >= 0.90:
+            return True
+    return False
 
 
 def detect_optical_secondary_peaks(
@@ -419,6 +523,7 @@ def detect_optical_secondary_peaks(
     annulus_outer_px: float = 10.0,
     peak_nsigma: float = 5.0,
     center_xy: tuple[float, float] | None = None,
+    saturated_core_mask_radius_arcsec: float = DEFAULT_OPTICAL_SATURATED_CORE_MASK_ARCSEC,
 ) -> OpticalSecondaryPeakResult:
     """Detect optical secondary peaks capped to ``max_radius_arcsec`` and ``>= min_flux_ratio``."""
     if pixel_scale_arcsec <= 0.0 or not math.isfinite(pixel_scale_arcsec):
@@ -429,6 +534,14 @@ def detect_optical_secondary_peaks(
         raise CutoutError(msg)
     if min_flux_ratio < 0.0 or not math.isfinite(min_flux_ratio):
         msg = f"min_flux_ratio must be finite and >= 0, got {min_flux_ratio!r}"
+        raise CutoutError(msg)
+    if saturated_core_mask_radius_arcsec < 0.0 or not math.isfinite(
+        saturated_core_mask_radius_arcsec
+    ):
+        msg = (
+            "saturated_core_mask_radius_arcsec must be finite and >= 0, "
+            f"got {saturated_core_mask_radius_arcsec!r}"
+        )
         raise CutoutError(msg)
 
     outer_px = float(max_radius_arcsec / pixel_scale_arcsec)
@@ -447,7 +560,9 @@ def detect_optical_secondary_peaks(
             central_peak=0.0,
             outer_radius_px=outer_px,
             pixel_scale_arcsec=pixel_scale_arcsec,
+            saturated_core_masked=False,
         )
+    raw_data = data.copy()
     fill = float(np.median(data[finite]))
     data[~finite] = fill
 
@@ -465,6 +580,20 @@ def detect_optical_secondary_peaks(
     residual = data - background
 
     exclusion_px = min(2.0 * aperture_radius_px, max(1.0, outer_px * 0.5))
+    saturated_core_masked = saturated_core_mask_radius_arcsec > 0.0 and _has_saturated_optical_core(
+        raw_data,
+        finite,
+        residual,
+        radius,
+        pixel_scale_arcsec=pixel_scale_arcsec,
+        noise=noise,
+        peak_nsigma=peak_nsigma,
+        saturated_core_mask_radius_arcsec=saturated_core_mask_radius_arcsec,
+    )
+    if saturated_core_masked:
+        sat_exclusion_px = float(saturated_core_mask_radius_arcsec / pixel_scale_arcsec)
+        exclusion_px = max(exclusion_px, sat_exclusion_px)
+
     central_mask = radius <= exclusion_px
     central_peak = max(0.0, float(np.max(residual[central_mask]))) if np.any(central_mask) else 0.0
     min_peak_val = (min_flux_ratio * central_peak) if central_peak > NOISE_FLOOR else None
@@ -487,6 +616,7 @@ def detect_optical_secondary_peaks(
             central_peak=central_peak,
             outer_radius_px=outer_px,
             pixel_scale_arcsec=pixel_scale_arcsec,
+            saturated_core_masked=saturated_core_masked,
         )
     peak_vals = residual[mask]
     peak_radii_arcsec = radius[mask] * pixel_scale_arcsec
@@ -500,6 +630,7 @@ def detect_optical_secondary_peaks(
         central_peak=central_peak,
         outer_radius_px=outer_px,
         pixel_scale_arcsec=pixel_scale_arcsec,
+        saturated_core_masked=saturated_core_masked,
     )
 
 
@@ -1084,6 +1215,9 @@ class CutoutApertureFalsifier:
                 if res.has_off_source_residual:
                     flags.append(f"OFF_SOURCE_RESIDUAL:{band}")
             elif not is_radio_band(band):
+                if has_zero_masked_core(image):
+                    flags.append(f"ZERO_MASKED_CORE:{band}")
+                    metrics[f"{band}.zero_masked_core"] = 1.0
                 if result.aperture_snr < self.min_snr:
                     flags.append(f"LOW_SNR:{band}")
                 if result.centroid_offset_px > self.max_centroid_offset_px:
@@ -1091,7 +1225,15 @@ class CutoutApertureFalsifier:
                 if result.n_secondary_peaks:
                     flags.append(f"SECONDARY_PEAKS:{band}")
         passed = not any(
-            f.startswith(("NONFINITE_PIXELS", "LOW_SNR", "CENTROID_OFFSET", "OFF_SOURCE_RESIDUAL"))
+            f.startswith(
+                (
+                    "NONFINITE_PIXELS",
+                    "ZERO_MASKED_CORE",
+                    "LOW_SNR",
+                    "CENTROID_OFFSET",
+                    "OFF_SOURCE_RESIDUAL",
+                )
+            )
             for f in flags
         )
         return FalsifierOutput(

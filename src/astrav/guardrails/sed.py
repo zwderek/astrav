@@ -64,6 +64,11 @@ T_DUST_GRID_K: FloatArray = np.arange(50.0, 1500.0 + 1.0, 25.0, dtype=np.float64
 T_DUST_CALIBRATED_GRID_K: FloatArray = np.arange(50.0, 1800.0 + 1.0, 25.0, dtype=np.float64)
 T_DISK_OPT_BOUNDS_K: tuple[float, float] = (50.0, 1000.0)
 T_DISK_OPT_CALIBRATED_BOUNDS_K: tuple[float, float] = (50.0, 1800.0)
+T_2BB_WARM_MAX_K = 1500.0
+T_2BB_OPT_BOUNDS_K: tuple[float, float] = (50.0, T_2BB_WARM_MAX_K)
+MIN_2BB_COMPONENT_EXCESS_FRACTION = 0.10
+COLD_COLLAPSE_T_DISK_MAX_K = 55.0
+MAX_PHYSICAL_PASSIVE_L_IR_OVER_L_STAR = 1.0
 T_2BB_COOL_SEEDS_K: tuple[float, ...] = (120.0, 250.0, 450.0)
 T_2BB_WARM_SEEDS_K: tuple[float, ...] = (500.0, 900.0, 1400.0)
 T_COMPANION_GRID_K: FloatArray = np.arange(1200.0, 4500.0 + 1.0, 150.0, dtype=np.float64)
@@ -341,16 +346,19 @@ def _fit_star_2bb_opt(
     t_star_init: float,
     log_n: float,
     *,
-    t_disk_bounds: tuple[float, float] = T_DISK_OPT_CALIBRATED_BOUNDS_K,
+    t_disk_bounds: tuple[float, float] = T_2BB_OPT_BOUNDS_K,
 ) -> SedModelFit:
-    """Fit a stellar photosphere plus a two-temperature dust disk (k = 6)."""
-    t_min, t_max = t_disk_bounds
+    """Fit a stellar photosphere plus a two-temperature dust disk (k = 6, T_warm <= 1500 K)."""
+    t_min = t_disk_bounds[0]
+    t_max = min(t_disk_bounds[1], T_2BB_WARM_MAX_K)
     min_gap = 50.0
     cool_max = max(t_min + 25.0, min(900.0, t_max - min_gap))
     s_init_vec = _normalised_vector(planck_shape(lam, t_star_init))
     best_chi2 = math.inf
     best_cool = min(200.0, cool_max)
     best_warm = min(max(best_cool + min_gap, 800.0), t_max)
+    best_valid_chi2 = math.inf
+    best_valid_seed: tuple[float, float] | None = None
 
     for t_c in T_2BB_COOL_SEEDS_K:
         if t_c < t_min or t_c > cool_max:
@@ -360,7 +368,7 @@ def _fit_star_2bb_opt(
             if t_w <= t_c + min_gap or t_w > t_max:
                 continue
             w_vec = _normalised_vector(planck_shape(lam, t_w))
-            _, resid = _weighted_nnls_residuals(
+            coefs_s, resid = _weighted_nnls_residuals(
                 np.column_stack([s_init_vec, c_vec, w_vec]), flux, inv_err
             )
             c2 = float(np.sum(resid**2))
@@ -368,6 +376,20 @@ def _fit_star_2bb_opt(
                 best_chi2 = c2
                 best_cool = t_c
                 best_warm = t_w
+            c_sum = float(np.sum(coefs_s[1] * c_vec))
+            w_sum = float(np.sum(coefs_s[2] * w_vec))
+            tot_exc = c_sum + w_sum
+            if (
+                tot_exc > 0.0
+                and (c_sum / tot_exc) >= MIN_2BB_COMPONENT_EXCESS_FRACTION
+                and (w_sum / tot_exc) >= MIN_2BB_COMPONENT_EXCESS_FRACTION
+                and c2 < best_valid_chi2
+            ):
+                best_valid_chi2 = c2
+                best_valid_seed = (t_c, t_w)
+
+    if best_valid_seed is not None:
+        best_cool, best_warm = best_valid_seed
 
     span_init = max(t_max - (best_cool + min_gap), 1.0)
     u_seed = min(max((best_warm - (best_cool + min_gap)) / span_init, 0.0), 1.0)
@@ -414,6 +436,15 @@ def _fit_star_2bb_opt(
     lum_warm = float(coefs[2]) / w_peak * (t_warm_best**4) if w_peak > 0.0 else 0.0
     total = lum_star + lum_cool + lum_warm
     frac = (lum_cool + lum_warm) / total if total > 0.0 else 0.0
+    cool_flux_sum = float(np.sum(coefs[1] * c_vec))
+    warm_flux_sum = float(np.sum(coefs[2] * w_vec))
+    excess_flux_sum = cool_flux_sum + warm_flux_sum
+    cool_flux_frac = cool_flux_sum / excess_flux_sum if excess_flux_sum > 0.0 else 0.0
+    warm_flux_frac = warm_flux_sum / excess_flux_sum if excess_flux_sum > 0.0 else 0.0
+    valid_two_component = (
+        cool_flux_frac >= MIN_2BB_COMPONENT_EXCESS_FRACTION
+        and warm_flux_frac >= MIN_2BB_COMPONENT_EXCESS_FRACTION
+    )
     return SedModelFit(
         model_name="Star+2BB",
         n_params=6,
@@ -424,6 +455,9 @@ def _fit_star_2bb_opt(
             "t_dust_cool_k": t_cool_best,
             "t_dust_warm_k": t_warm_best,
             "excess_luminosity_fraction": frac,
+            "cool_excess_flux_fraction": cool_flux_frac,
+            "warm_excess_flux_fraction": warm_flux_frac,
+            "valid_two_component": 1.0 if valid_two_component else 0.0,
         },
     )
 
@@ -727,18 +761,22 @@ def compare_sed_models(inp: SedInput) -> SedModelComparison:
         inv_err,
         t_star_refined,
         log_n,
-        t_disk_bounds=T_DISK_OPT_CALIBRATED_BOUNDS_K,
+        t_disk_bounds=T_2BB_OPT_BOUNDS_K,
     )
     star_hotdog = _fit_star_hotdog_opt(lam, flux, inv_err, t_star_refined, log_n)
     star_binary = _fit_star_binary_opt(lam, flux, inv_err, t_star_refined, log_n)
 
-    candidates = (
-        [phot, star_disk, star_2bb, star_hotdog, star_binary]
-        if inp.calibration_mode
-        else [phot, star_disk, star_hotdog, star_binary]
-    )
+    star_2bb_valid = star_2bb.params.get("valid_two_component", 0.0) >= 0.5
+    if inp.calibration_mode:
+        candidates = (
+            [phot, star_disk, star_2bb, star_hotdog, star_binary]
+            if star_2bb_valid
+            else [phot, star_disk, star_hotdog, star_binary]
+        )
+    else:
+        candidates = [phot, star_disk, star_hotdog, star_binary]
     best = min(candidates, key=lambda m: (m.bic, m.n_params))
-    best_disk_bic = min(star_disk.bic, star_2bb.bic)
+    best_disk_bic = min(star_disk.bic, star_2bb.bic) if star_2bb_valid else star_disk.bic
     return SedModelComparison(
         candidate_id=inp.candidate_id,
         n_bands=n_bands,
@@ -886,31 +924,43 @@ def fit_sed_grid_bic(inp: SedInput) -> FalsifierOutput:
         if locus.has_color_locus_excess:
             flags.append("COLOR_LOCUS_EXCESS")
 
-        star_model_flux = float(scale_a[i1]) * star_t[:, i1]
-        star_amp_raw = (
-            float(scale_a[i1]) / float(star_peak[i1]) if float(star_peak[i1]) > 0 else 0.0
-        )
-        excess_dust = fit_excess_only_dust(
-            points,
-            t_star_k=float(T_STAR_GRID_K[i1]),
-            star_flux_model=star_model_flux,
-            star_amp_raw=star_amp_raw,
-            locus_result=locus,
-            t_dust_bounds=(inp.calibrated_t_dust_min_k, inp.calibrated_t_dust_max_k),
-            systematic_flux_floor=inp.systematic_flux_floor,
-            fallback_t_dust_k=best_t_dust,
-        )
-        metrics.update(
-            {
-                "excess_only_t_dust_k": excess_dust.t_dust_k,
-                "excess_ir_flux_w_m2": excess_dust.excess_ir_flux_w_m2,
-                "stellar_bolometric_flux_w_m2": excess_dust.stellar_bolometric_flux_w_m2,
-                "l_ir_over_l_star": excess_dust.l_ir_over_l_star,
-                "used_pecaut_mamajek_bolometric": (
-                    1.0 if excess_dust.used_pecaut_mamajek_bolometric else 0.0
-                ),
-            }
-        )
+        if excess_required:
+            star_model_flux = float(scale_a[i1]) * star_t[:, i1]
+            star_amp_raw = (
+                float(scale_a[i1]) / float(star_peak[i1]) if float(star_peak[i1]) > 0 else 0.0
+            )
+            excess_dust = fit_excess_only_dust(
+                points,
+                t_star_k=float(T_STAR_GRID_K[i1]),
+                star_flux_model=star_model_flux,
+                star_amp_raw=star_amp_raw,
+                locus_result=locus,
+                t_dust_bounds=(inp.calibrated_t_dust_min_k, inp.calibrated_t_dust_max_k),
+                systematic_flux_floor=inp.systematic_flux_floor,
+                fallback_t_dust_k=best_t_dust,
+            )
+            metrics.update(
+                {
+                    "excess_only_t_dust_k": excess_dust.t_dust_k,
+                    "excess_ir_flux_w_m2": excess_dust.excess_ir_flux_w_m2,
+                    "stellar_bolometric_flux_w_m2": excess_dust.stellar_bolometric_flux_w_m2,
+                    "l_ir_over_l_star": excess_dust.l_ir_over_l_star,
+                    "excess_only_l_ir_over_l_star": excess_dust.l_ir_over_l_star,
+                    "used_pecaut_mamajek_bolometric": (
+                        1.0 if excess_dust.used_pecaut_mamajek_bolometric else 0.0
+                    ),
+                }
+            )
+        else:
+            metrics.update(
+                {
+                    "excess_only_t_dust_k": 0.0,
+                    "excess_ir_flux_w_m2": 0.0,
+                    "l_ir_over_l_star": 0.0,
+                    "excess_only_l_ir_over_l_star": 0.0,
+                    "used_pecaut_mamajek_bolometric": 0.0,
+                }
+            )
 
     run_comparison = (inp.compare_mimic_models or inp.calibration_mode) and (
         n_bands >= MIN_BANDS_FOR_EXCESS_FIT
@@ -943,6 +993,13 @@ def fit_sed_grid_bic(inp: SedInput) -> FalsifierOutput:
                     "delta_bic_best_disk_vs_binary": comp.delta_bic_best_disk_vs_binary,
                     "best_t_2bb_cool_k": comp.star_2bb.params["t_dust_cool_k"],
                     "best_t_2bb_warm_k": comp.star_2bb.params["t_dust_warm_k"],
+                    "star_2bb_cool_flux_fraction": comp.star_2bb.params[
+                        "cool_excess_flux_fraction"
+                    ],
+                    "star_2bb_warm_flux_fraction": comp.star_2bb.params[
+                        "warm_excess_flux_fraction"
+                    ],
+                    "star_2bb_valid_two_component": comp.star_2bb.params["valid_two_component"],
                 }
             )
         model_flag = {
@@ -986,6 +1043,19 @@ def fit_sed_grid_bic(inp: SedInput) -> FalsifierOutput:
                 flags.append("SED_MIMIC_BINARY")
                 triggered_mimic = True
                 passed = False
+
+    if inp.calibration_mode:
+        best_t_disk_opt = metrics.get("best_t_disk_opt_k")
+        excess_l_ir = metrics.get("excess_only_l_ir_over_l_star", 0.0)
+        unphysical_cold_collapse = excess_required and (
+            (best_t_disk_opt is not None and best_t_disk_opt <= COLD_COLLAPSE_T_DISK_MAX_K)
+            or excess_l_ir > MAX_PHYSICAL_PASSIVE_L_IR_OVER_L_STAR
+        )
+        sed_physical_dust_valid = excess_required and (not unphysical_cold_collapse)
+        metrics["sed_physical_dust_valid"] = 1.0 if sed_physical_dust_valid else 0.0
+        if unphysical_cold_collapse:
+            flags.append("SED_UNPHYSICAL_COLD_COLLAPSE")
+            passed = False
 
     summary = (
         f"delta_BIC={delta_bic:.3f} (threshold {inp.delta_bic_threshold:g}); "

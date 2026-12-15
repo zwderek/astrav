@@ -155,6 +155,8 @@ def test_deterministic_gaia_dr4_control_matching_and_roundtrip(tmp_path: Path) -
     assert balance["ks_pvalue_g"] > 0.2
     assert balance["ks_pvalue_bp_rp"] > 0.2
     assert balance["ks_pvalue_abs_b"] > 0.2
+    assert balance["ks_pvalue_dec"] > 0.2
+    assert matched_a[0]["delta_dec"] is not None
 
     out_pq = write_control_catalog(matched_a, tmp_path / "control_200.parquet")
     manifest = SelectionManifest(
@@ -182,6 +184,8 @@ async def test_control_pool_adql_and_maxrec_truncation_guard() -> None:
     adql_dr3 = build_gaia_dr4_control_pool_adql(targets, pool_limit=500, use_dr3_fallback=True)
     assert "gaiadr4.gaia_source" in adql_dr4
     assert "gaiadr3.gaia_source" in adql_dr3
+    assert "ORDER BY g.random_index" in adql_dr4
+    assert "ORDER BY g.random_index" in adql_dr3
 
     with pytest.raises(ValueError, match="strictly less than maxrec"):
         await fetch_gaia_dr4_control_pool(
@@ -263,8 +267,11 @@ def test_control_500_split_and_excess_150_generation_roundtrip(tmp_path: Path) -
     val = [r for r in ctrl_500_a if r["split"] == "validate"]
     assert len(cal) == 250
     assert len(val) == 250
+    assert ctrl_500_a[0]["source_catalog"] == "gaia_dr3_control_500"
     assert evaluate_control_match_balance(targets, cal)["ks_pvalue_g"] > 0.2
+    assert evaluate_control_match_balance(targets, cal)["ks_pvalue_dec"] > 0.2
     assert evaluate_control_match_balance(targets, val)["ks_pvalue_g"] > 0.2
+    assert evaluate_control_match_balance(targets, val)["ks_pvalue_dec"] > 0.2
 
     out_500 = write_control_catalog(ctrl_500_a, tmp_path / "control_500.parquet")
     cal_manifest = SelectionManifest(
@@ -278,7 +285,7 @@ def test_control_500_split_and_excess_150_generation_roundtrip(tmp_path: Path) -
     assert len(list(GaiaDr4ControlSource().iter_candidates(cal_manifest))) == 250
     assert len(list(GaiaDr4ControlSource().iter_candidates(val_manifest))) == 250
 
-    # Excess pool: mix valid high-SNR red stars with low-SNR and non-excess contaminants.
+    # Excess pool: mix valid high-SNR warm-excess stars with artifact/cold contaminants.
     excess_pool: list[dict[str, Any]] = []
     for idx in range(300):
         base = targets[idx % len(targets)]
@@ -289,7 +296,7 @@ def test_control_500_split_and_excess_150_generation_roundtrip(tmp_path: Path) -
                 "source_id": 20_000_000_000_000 + idx,
                 "ra": float(rng.uniform(0.0, 360.0)),
                 "dec": float(rng.uniform(-80.0, 75.0)),
-                "ref_epoch": 2017.5,
+                "ref_epoch": 2016.0,
                 "b": float(base["b_deg"]) + float(rng.normal(0.0, 0.8)),
                 "phot_g_mean_mag": float(base["phot_g_mean_mag"]) + float(rng.normal(0.0, 0.05)),
                 "bp_rp": bprp,
@@ -297,14 +304,22 @@ def test_control_500_split_and_excess_150_generation_roundtrip(tmp_path: Path) -
                 "ipd_frac_multi_peak": 1,
                 "w1mpro": w1,
                 "w1mpro_error": 0.025,
+                "w2mpro": w1 - 0.25,
+                "w2mpro_error": 0.03,
                 "w3mpro": w1 - (1.2 + 0.04 * bprp),
                 "w3mpro_error": 0.10,  # SNR ~ 10.9 >= 5
+                "cc_flags": "0000",
+                "ext_flag": 0,
                 "allwise_designation": f"J111111.11-1111{idx:04d}",
             }
         )
-    # Add contaminants that MUST be rejected: low W3 SNR, no W1-W3 excess, and CH53 target ID.
+    # Add contaminants that MUST be rejected: low W3 SNR, no W1-W3 excess, cold W1-W2,
+    # bad cc_flags, extended ext_flag>=2, and CH53 target ID.
     excess_pool.append({**excess_pool[0], "source_id": 29_000_000_000_001, "w3mpro_error": 0.40})
     excess_pool.append({**excess_pool[0], "source_id": 29_000_000_000_002, "w3mpro": 12.9})
+    excess_pool.append({**excess_pool[0], "source_id": 29_000_000_000_003, "w2mpro": 12.98})
+    excess_pool.append({**excess_pool[0], "source_id": 29_000_000_000_004, "cc_flags": "h000"})
+    excess_pool.append({**excess_pool[0], "source_id": 29_000_000_000_005, "ext_flag": 2})
     excess_pool.append({**excess_pool[0], "source_id": int(targets[0]["gaia_source_id"])})
 
     ctrl_150 = match_excess_controls(
@@ -313,25 +328,41 @@ def test_control_500_split_and_excess_150_generation_roundtrip(tmp_path: Path) -
         n_controls=150,
         min_w3_snr=5.0,
         min_w1_w3_excess=0.50,
+        min_w1_minus_w2=0.15,
+        require_clean_wise_flags=True,
         clean_locus=locus,
         exclude_source_ids={r["gaia_source_id"] for r in ctrl_500_a},
     )
     assert len(ctrl_150) == 150
     assert ctrl_150[0]["candidate_id"] == "CTRLX_001"
+    assert ctrl_150[0]["source_catalog"] == "gaia_dr3_control_excess_150"
     exc_ids = {r["gaia_source_id"] for r in ctrl_150}
-    assert 29_000_000_000_001 not in exc_ids
-    assert 29_000_000_000_002 not in exc_ids
-    assert int(targets[0]["gaia_source_id"]) not in exc_ids
+    for bad_id in (
+        29_000_000_000_001,
+        29_000_000_000_002,
+        29_000_000_000_003,
+        29_000_000_000_004,
+        29_000_000_000_005,
+        int(targets[0]["gaia_source_id"]),
+    ):
+        assert bad_id not in exc_ids
     assert all(r["w3_snr"] >= 5.0 for r in ctrl_150)
+    assert all(r["w1_minus_w2"] >= 0.15 for r in ctrl_150)
     assert all(r["w1_minus_w3_excess"] >= 0.50 for r in ctrl_150)
+    assert all(r["cc_flags"] == "0000" for r in ctrl_150)
 
-    # Validate AllWISE ADQL builders (clean & excess) contain POWER-based M_G and W3 cuts.
+    # Validate AllWISE ADQL builders (clean & excess) contain ORDER BY, M_G, warm W1-W2, and flags.
     adql_clean = build_gaia_allwise_control_pool_adql(targets, require_w3_excess=False)
     adql_exc = build_gaia_allwise_control_pool_adql(targets, require_w3_excess=True)
     assert "allwise_best_neighbour" in adql_clean
     assert "POWER(10.0" in adql_clean
+    assert "ORDER BY g.random_index" in adql_clean
+    assert "ORDER BY g.random_index" in adql_exc
     assert "w3mpro_error <=" in adql_exc
     assert "(aw.w1mpro - aw.w3mpro) >=" in adql_exc
+    assert "(aw.w1mpro - aw.w2mpro) >=" in adql_exc
+    assert "aw.cc_flags = '0000'" in adql_exc
+    assert "aw.ext_flag < 2" in adql_exc
 
     # assign_stratified_splits bounds validation.
     with pytest.raises(ValueError, match="calibrate_count"):

@@ -20,7 +20,11 @@ from astropy.wcs import WCS
 from astrav.core.plugins import SurveyClientProtocol
 from astrav.core.schemas import CandidateRecord, FetchStatus, SurveyPayload
 from astrav.surveys.client import SurveyClient
-from astrav.surveys.http_archive import fits_has_finite_pixels, has_fits_magic
+from astrav.surveys.http_archive import (
+    fits_has_finite_pixels,
+    fits_has_zero_masked_core,
+    has_fits_magic,
+)
 from astrav.surveys.moc_router import MocSurveyRouter
 
 LEGACY_CUTOUT_URL = "https://www.legacysurvey.org/viewer/fits-cutout"
@@ -212,6 +216,22 @@ def _parse_fits_header_block(raw: bytes) -> tuple[fits.Header, int] | None:
     return hdr, len(hdr_bytes)
 
 
+def _infer_wcs_pixscale_arcsec(wcs_slice: WCS | None, *, default_arcsec: float = 0.1) -> float:
+    if wcs_slice is None:
+        return default_arcsec
+    try:
+        from astropy.wcs.utils import proj_plane_pixel_scales
+
+        scales = proj_plane_pixel_scales(wcs_slice.celestial)
+        if len(scales) >= 2:
+            mean_deg = float(np.mean(np.abs(scales[:2])))
+            if math.isfinite(mean_deg) and mean_deg > 0.0:
+                return mean_deg * 3600.0
+    except Exception:
+        pass
+    return default_arcsec
+
+
 def _build_cutout_fits_bytes(
     stamp: np.ndarray,
     *,
@@ -220,6 +240,7 @@ def _build_cutout_fits_bytes(
     cut_hdr = wcs_slice.to_header() if wcs_slice is not None else fits.Header()
     cut_hdr["TELESCOP"] = "Euclid"
     cut_hdr["INSTRUME"] = "VIS"
+    cut_hdr["PIXSCALE"] = round(_infer_wcs_pixscale_arcsec(wcs_slice, default_arcsec=0.1), 6)
     buf = BytesIO()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", VerifyWarning)
@@ -298,6 +319,7 @@ class LegacyDr10SurveyPlugin:
         mast_timeout_s: float = 12.0,
         euclid_mer_radius_arcsec: float = 5.0,
         maxrec: int = 200,
+        euclid_sia_maxrec: int = 5000,
     ) -> None:
         self.size_px = size_px
         self.fov_arcsec = fov_arcsec
@@ -308,6 +330,7 @@ class LegacyDr10SurveyPlugin:
         self.mast_timeout_s = mast_timeout_s
         self.euclid_mer_radius_arcsec = euclid_mer_radius_arcsec
         self.maxrec = maxrec
+        self.euclid_sia_maxrec = max(maxrec, euclid_sia_maxrec)
 
     async def _fetch_validated_fits_cutout(
         self,
@@ -352,12 +375,13 @@ class LegacyDr10SurveyPlugin:
                 }
             )
         if not fits_has_finite_pixels(path):
+            reason = "zero_masked_core" if fits_has_zero_masked_core(path) else "zero_finite_pixels"
             return payload.model_copy(
                 update={
                     "status": FetchStatus.EMPTY_VERIFIED,
                     "row_count": 0,
                     "artifacts": {},
-                    "warnings": [*payload.warnings, f"{survey_name}:zero_finite_pixels"],
+                    "warnings": [*payload.warnings, f"{survey_name}:{reason}"],
                 }
             )
         return payload
@@ -428,7 +452,7 @@ class LegacyDr10SurveyPlugin:
                 elif resid_p.status == FetchStatus.CLIENT_ERROR:
                     client_error = True
 
-        elif self.router.covers("decaps2", ra, dec):
+        if optical_tier is None and self.router.covers("decaps2", ra, dec):
             attempted.append("decaps2")
             decaps_art = f"{cid}_decaps2.fits"
             decaps_p = await self._fetch_validated_fits_cutout(
@@ -441,7 +465,7 @@ class LegacyDr10SurveyPlugin:
                 candidate_id=cid,
                 artifact_name=decaps_art,
             )
-            query_sha = decaps_p.query_sha256
+            query_sha = query_sha or decaps_p.query_sha256
             statuses["decaps2"] = str(decaps_p.status)
             warns.extend(decaps_p.warnings)
             if decaps_p.status == FetchStatus.TIMEOUT_UNVERIFIED:
@@ -451,6 +475,8 @@ class LegacyDr10SurveyPlugin:
             elif decaps_p.status == FetchStatus.OK and decaps_art in decaps_p.artifacts:
                 arts["optical_fits"] = decaps_p.artifacts[decaps_art]
                 optical_tier = "decaps2"
+                timed_out = False
+                client_error = False
 
         if optical_tier is None and self.router.covers("panstarrs1", ra, dec):
             attempted.append("panstarrs1")
@@ -480,6 +506,8 @@ class LegacyDr10SurveyPlugin:
             elif ps1_p.status == FetchStatus.OK and ps1_art in ps1_p.artifacts:
                 arts["optical_fits"] = ps1_p.artifacts[ps1_art]
                 optical_tier = "panstarrs1"
+                timed_out = False
+                client_error = False
 
         return _OpticalTierOutcome(
             attempted=attempted,
@@ -637,7 +665,12 @@ class LegacyDr10SurveyPlugin:
         # If server returned the entire compact FITS image in the first response, validate directly.
         if len(raw_hdr) >= data_offset + total_image_bytes:
             if not fits_has_finite_pixels(raw_hdr):
-                return FetchStatus.EMPTY_VERIFIED, b"", ["euclid_dr1:zero_finite_pixels"]
+                reason = (
+                    "zero_masked_core"
+                    if fits_has_zero_masked_core(raw_hdr)
+                    else "zero_finite_pixels"
+                )
+                return FetchStatus.EMPTY_VERIFIED, b"", [f"euclid_dr1:{reason}"]
             return FetchStatus.OK, raw_hdr, []
 
         try:
@@ -690,7 +723,12 @@ class LegacyDr10SurveyPlugin:
         if not has_fits_magic(cutout_bytes):
             return FetchStatus.CLIENT_ERROR, b"", ["euclid_dr1:invalid_fits_magic"]
         if not fits_has_finite_pixels(cutout_bytes):
-            return FetchStatus.EMPTY_VERIFIED, b"", ["euclid_dr1:zero_finite_pixels"]
+            reason = (
+                "zero_masked_core"
+                if fits_has_zero_masked_core(cutout_bytes)
+                else "zero_finite_pixels"
+            )
+            return FetchStatus.EMPTY_VERIFIED, b"", [f"euclid_dr1:{reason}"]
         return FetchStatus.OK, cutout_bytes, []
 
     async def _run_euclid(
@@ -726,7 +764,7 @@ class LegacyDr10SurveyPlugin:
                 IRSA_SIA_ENDPOINT,
                 build_euclid_dr1_sia_params(ra, dec, collection=collection),
                 candidate_id=cid,
-                maxrec=self.maxrec,
+                maxrec=max(self.maxrec, self.euclid_sia_maxrec),
                 cache_kind="euclid_sia",
             )
 
@@ -884,23 +922,25 @@ class LegacyDr10SurveyPlugin:
             "size_px": self.size_px,
         }
         cut_sha, cached_path = client.lookup_cached_cutout(cut_key, require_fits=True)
-        if cached_path is not None and fits_has_finite_pixels(cached_path):
-            return _EuclidTierOutcome(
-                attempted=True,
-                status=FetchStatus.OK,
-                mer_status=str(mer_payload.status),
-                artifacts={"euclid_fits": str(cached_path)},
-                warnings=warns,
-                query_sha256=query_sha or cut_sha,
-                vis_det=vis_det,
-                mer_count=len(mer_matches),
-                mer_nearest_arcsec=mer_nearest,
-                mer_neighbor_within_1p5arcsec=mer_neighbor_1p5,
-                mosaic_obs_id=mosaic_obs_id,
-                truncated=truncated,
-                timed_out=timed_out,
-                client_error=client_error,
-            )
+        if cached_path is not None:
+            if fits_has_finite_pixels(cached_path):
+                return _EuclidTierOutcome(
+                    attempted=True,
+                    status=FetchStatus.OK,
+                    mer_status=str(mer_payload.status),
+                    artifacts={"euclid_fits": str(cached_path)},
+                    warnings=warns,
+                    query_sha256=query_sha or cut_sha,
+                    vis_det=vis_det,
+                    mer_count=len(mer_matches),
+                    mer_nearest_arcsec=mer_nearest,
+                    mer_neighbor_within_1p5arcsec=mer_neighbor_1p5,
+                    mosaic_obs_id=mosaic_obs_id,
+                    truncated=truncated,
+                    timed_out=timed_out,
+                    client_error=client_error,
+                )
+            cached_path.unlink(missing_ok=True)
 
         cut_status, cutout_bytes, cut_warns = await self._fetch_euclid_vis_cutout_bytes(
             client,
@@ -1064,8 +1104,16 @@ class LegacyDr10SurveyPlugin:
             min(resolutions, key=lambda pair: pair[0]) if resolutions else (None, None)
         )
 
+        optical_timeout_unrecovered = (
+            opt_res.optical_tier is None
+            and opt_res.timed_out
+            and "euclid_dr1" not in tiers_succeeded
+        )
+
         if saw_truncated:
             status = FetchStatus.TRUNCATED_ABORT
+        elif optical_timeout_unrecovered:
+            status = FetchStatus.TIMEOUT_UNVERIFIED
         elif tiers_succeeded:
             status = FetchStatus.OK
         elif saw_timeout:

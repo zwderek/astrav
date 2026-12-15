@@ -14,11 +14,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from scipy.stats import beta as beta_dist
 
 from astrav.core.ports import ArtifactStore
-from astrav.core.schemas import CandidateRecord
-from astrav.guardrails import CUTOUT_SUFFIX
+from astrav.core.schemas import CandidateRecord, EvidencePacket
+from astrav.guardrails import CUTOUT_SUFFIX, PHOTOMETRY_FILE, VARIABILITY_FILE
 from astrav.guardrails.blends import ResidualDipoleGBin
 from astrav.guardrails.cutouts import (
     DEFAULT_OPTICAL_OUTER_RADIUS_ARCSEC,
+    DEFAULT_RESIDUAL_CORE_MASK_RADIUS_ARCSEC,
     infer_pixel_scale_arcsec,
     load_cutout,
     measure_residual_dipole,
@@ -27,17 +28,29 @@ from astrav.guardrails.photometry import (
     DEFAULT_LOCUS_KS_W1_SIGMA,
     DEFAULT_LOCUS_KS_W2_SIGMA,
     DEFAULT_LOCUS_W1_W3_SIGMA,
+    FLUX_TO_MAG_ERR_FACTOR,
     ColorLocusKnot,
     ColorLocusTable,
     default_fgk_color_locus,
     interpolate_pecaut_mamajek,
 )
-from astrav.guardrails.variability import VariabilityControlRef
+from astrav.guardrails.sed import SedInput, fit_sed_grid_bic
+from astrav.guardrails.variability import (
+    DEFAULT_MAD_CLIP_SIGMA,
+    VariabilityControlRef,
+    VariabilityPayload,
+    evaluate_variability,
+    load_variability,
+)
 
 MAD_TO_SIGMA = 1.482602218505602
 MIN_KS_WISE_SIGMA_FLOOR = 0.02
 MIN_W1_W3_SIGMA_FLOOR = 0.05
 DEFAULT_MIN_DIPOLE_P95_SNR = 3.0
+MAX_W1_W3_PHOTOSPHERE_DEVIATION_MAG = 0.50
+WISE_NON_DETECTION_QUAL: frozenset[str] = frozenset({"U", "X"})
+WISE_SNR3_PH_QUAL: frozenset[str] = frozenset({"A", "B"})
+_HARD_WISE_CC_CODES: frozenset[str] = frozenset({"D", "P", "H", "O"})
 
 _FORBIDDEN_TARGET_SPLITS: frozenset[str] = frozenset(
     {"validate", "validation", "test", "holdout", "target", "ch53"}
@@ -58,7 +71,12 @@ class ControlCalibrationSample(BaseModel):
     w1_mag: float | None = None
     w2_mag: float | None = None
     w3_mag: float | None = None
+    wise_ph_qual: str | None = Field(default=None, min_length=4, max_length=4)
+    w3_snr: float | None = Field(default=None, ge=0.0)
+    is_hard_vetoed: bool = False
+    has_sed_excess: bool = False
     residual_peak_snr: float | None = Field(default=None, ge=0.0)
+    residual_is_bipolar_dipole: bool | None = None
     stetson_j_w1_w2: float | None = None
     w1_slope_mag_yr: float | None = None
     w2_slope_mag_yr: float | None = None
@@ -133,12 +151,51 @@ def _finite_int(val: Any) -> int | None:
     return rounded if math.isclose(num, float(rounded), abs_tol=1e-6) else None
 
 
-def _is_wise_detection(ph_qual: str | None, band_idx: int, mag_err: float | None) -> bool:
+def is_wise_detection(
+    ph_qual: str | None,
+    band_idx: int,
+    mag_err: float | None = None,
+    *,
+    allowed_qual: frozenset[str] | None = None,
+    require_ph_qual: bool = False,
+) -> bool:
+    """Return True when WISE band ``band_idx`` (0..3) is a real detection, not an upper limit."""
+    if ph_qual is not None and len(ph_qual) > band_idx:
+        code = ph_qual[band_idx].upper()
+        if code in WISE_NON_DETECTION_QUAL:
+            return False
+        if allowed_qual is not None:
+            return code in allowed_qual
+        return True
+    if require_ph_qual:
+        return False
     if mag_err is not None and mag_err > 0.0:
         return True
-    if ph_qual is None or len(ph_qual) <= band_idx:
+    return ph_qual is None
+
+
+def _is_clean_w3_photosphere(sample: ControlCalibrationSample) -> bool:
+    """Return True when ``sample`` is an unvetoed ``ph_qual[2] in ('A', 'B')`` W3 photosphere."""
+    if sample.is_hard_vetoed or sample.has_sed_excess:
         return False
-    return ph_qual[band_idx].upper() not in ("U", "X")
+    if sample.bp_rp is None or sample.w1_mag is None or sample.w3_mag is None:
+        return False
+    if not (
+        math.isfinite(sample.bp_rp)
+        and math.isfinite(sample.w1_mag)
+        and math.isfinite(sample.w3_mag)
+    ):
+        return False
+    if sample.wise_ph_qual is not None and (
+        len(sample.wise_ph_qual) < 3 or sample.wise_ph_qual[2].upper() not in WISE_SNR3_PH_QUAL
+    ):
+        return False
+    if sample.w3_snr is not None and sample.w3_snr < 3.0:
+        return False
+    pm_w1_w3 = interpolate_pecaut_mamajek(float(sample.bp_rp)).w1_minus_w3
+    return (
+        abs(float(sample.w1_mag - sample.w3_mag) - pm_w1_w3) <= MAX_W1_W3_PHOTOSPHERE_DEVIATION_MAG
+    )
 
 
 def validate_control_only_cohort(
@@ -260,28 +317,26 @@ def fit_color_locus(
     if len(distinct_bprp) < 2:
         return default_fgk_color_locus()
 
+    clean_bprp = [s for s in with_bprp if not s.is_hard_vetoed and not s.has_sed_excess]
+    locus_pool = (
+        clean_bprp
+        if len({round(float(s.bp_rp), 6) for s in clean_bprp if s.bp_rp is not None}) >= 2
+        else with_bprp
+    )
+
     ks_w1_all = [
         (float(s.bp_rp), float(s.ks_mag - s.w1_mag))
-        for s in with_bprp
+        for s in locus_pool
         if s.bp_rp is not None and s.ks_mag is not None and s.w1_mag is not None
     ]
     ks_w2_all = [
         (float(s.bp_rp), float(s.ks_mag - s.w2_mag))
-        for s in with_bprp
+        for s in locus_pool
         if s.bp_rp is not None and s.ks_mag is not None and s.w2_mag is not None
-    ]
-    w1_w3_all = [
-        (float(s.bp_rp), float(s.w1_mag - s.w3_mag))
-        for s in with_bprp
-        if s.bp_rp is not None
-        and s.w1_mag is not None
-        and s.w3_mag is not None
-        and -1.5 <= (s.w1_mag - s.w3_mag) <= 1.5
     ]
 
     global_ks_w1 = _fit_robust_linear_color(ks_w1_all, sigma_floor=MIN_KS_WISE_SIGMA_FLOOR)
     global_ks_w2 = _fit_robust_linear_color(ks_w2_all, sigma_floor=MIN_KS_WISE_SIGMA_FLOOR)
-    global_w1_w3 = _fit_robust_linear_color(w1_w3_all, sigma_floor=MIN_W1_W3_SIGMA_FLOOR)
 
     eff_knots = min(n_knots, max(2, len(with_bprp) // max(1, min_bin_points)), len(distinct_bprp))
     chunks = [
@@ -293,6 +348,8 @@ def fit_color_locus(
     knots: list[ColorLocusKnot] = []
     for idx_list in chunks:
         bin_samples = [with_bprp[int(i)] for i in idx_list]
+        unvetoed_bin = [s for s in bin_samples if not s.is_hard_vetoed and not s.has_sed_excess]
+        ks_bin_source = unvetoed_bin if unvetoed_bin else bin_samples
         bprp_vals = [float(s.bp_rp) for s in bin_samples if s.bp_rp is not None]
         knot_bprp = round(float(np.median(np.asarray(bprp_vals, dtype=np.float64))), 6)
         if knots and knot_bprp <= knots[-1].bp_rp:
@@ -301,7 +358,7 @@ def fit_color_locus(
 
         bin_ks_w1 = [
             float(s.ks_mag - s.w1_mag)
-            for s in bin_samples
+            for s in ks_bin_source
             if s.ks_mag is not None and s.w1_mag is not None
         ]
         if len(bin_ks_w1) >= min_bin_points:
@@ -320,7 +377,7 @@ def fit_color_locus(
 
         bin_ks_w2 = [
             float(s.ks_mag - s.w2_mag)
-            for s in bin_samples
+            for s in ks_bin_source
             if s.ks_mag is not None and s.w2_mag is not None
         ]
         if len(bin_ks_w2) >= min_bin_points:
@@ -340,18 +397,9 @@ def fit_color_locus(
         bin_w1_w3 = [
             float(s.w1_mag - s.w3_mag)
             for s in bin_samples
-            if s.w1_mag is not None
-            and s.w3_mag is not None
-            and -1.5 <= (s.w1_mag - s.w3_mag) <= 1.5
+            if _is_clean_w3_photosphere(s) and s.w1_mag is not None and s.w3_mag is not None
         ]
         if len(bin_w1_w3) >= min_bin_points:
-            w1_w3_med, w1_w3_sig = _robust_location_and_sigma(
-                bin_w1_w3, sigma_floor=MIN_W1_W3_SIGMA_FLOOR
-            )
-        elif global_w1_w3 is not None:
-            w1_w3_med = global_w1_w3[0] + global_w1_w3[1] * knot_bprp
-            w1_w3_sig = global_w1_w3[2]
-        elif len(bin_w1_w3) >= 2:
             w1_w3_med, w1_w3_sig = _robust_location_and_sigma(
                 bin_w1_w3, sigma_floor=MIN_W1_W3_SIGMA_FLOOR
             )
@@ -375,6 +423,16 @@ def fit_color_locus(
     return ColorLocusTable(knots=knots)
 
 
+def _effective_bipolar_dipole_snr(sample: ControlCalibrationSample) -> float | None:
+    if sample.residual_peak_snr is None or not math.isfinite(sample.residual_peak_snr):
+        return None
+    if sample.residual_peak_snr < 0.0:
+        return None
+    if sample.residual_is_bipolar_dipole is False:
+        return 0.0
+    return float(sample.residual_peak_snr)
+
+
 def fit_residual_dipole_g_bins(
     samples: Sequence[ControlCalibrationSample],
     *,
@@ -382,20 +440,20 @@ def fit_residual_dipole_g_bins(
     min_bin_points: int = 5,
     min_p95_snr: float = DEFAULT_MIN_DIPOLE_P95_SNR,
 ) -> list[ResidualDipoleGBin]:
-    """Fit G-magnitude-stratified 95th-percentile residual dipole peak SNR thresholds."""
+    """Fit G-stratified 95th-percentile core-masked bipolar residual dipole SNR thresholds."""
     if n_bins < 1:
         msg = f"n_bins must be >= 1, got {n_bins!r}."
         raise ValueError(msg)
 
+    unvetoed = [s for s in samples if not s.is_hard_vetoed]
+    pool = unvetoed if unvetoed else list(samples)
     valid = sorted(
         (
-            (float(s.g_mag), float(s.residual_peak_snr), s.candidate_id)
-            for s in samples
+            (float(s.g_mag), eff_snr, s.candidate_id)
+            for s in pool
             if s.g_mag is not None
-            and s.residual_peak_snr is not None
             and math.isfinite(s.g_mag)
-            and math.isfinite(s.residual_peak_snr)
-            and s.residual_peak_snr >= 0.0
+            and (eff_snr := _effective_bipolar_dipole_snr(s)) is not None
         ),
         key=lambda item: (item[0], item[2]),
     )
@@ -443,7 +501,9 @@ def fit_variability_control_ref(
     w1_abs_vals: list[float] = []
     w2_abs_vals: list[float] = []
 
-    for sample in samples:
+    unvetoed = [s for s in samples if not s.is_hard_vetoed]
+    pool = unvetoed if unvetoed else list(samples)
+    for sample in pool:
         if sample.n_epochs_clean is not None and sample.n_epochs_clean < min_epochs_clean:
             continue
         if sample.baseline_years is not None and sample.baseline_years < min_baseline_years:
@@ -519,10 +579,14 @@ def fit_calibration_reference(
         and s.w1_mag is not None
         and (s.ks_mag is not None or s.w3_mag is not None)
     )
-    n_w3 = sum(
-        1 for s in ordered if s.bp_rp is not None and s.w1_mag is not None and s.w3_mag is not None
+    n_w3 = sum(1 for s in ordered if _is_clean_w3_photosphere(s))
+    n_dipole = sum(
+        1
+        for s in ordered
+        if not s.is_hard_vetoed
+        and s.g_mag is not None
+        and _effective_bipolar_dipole_snr(s) is not None
     )
-    n_dipole = sum(1 for s in ordered if s.g_mag is not None and s.residual_peak_snr is not None)
 
     summary = CalibrationCohortSummary(
         cohort_id=cohort_id,
@@ -647,22 +711,114 @@ def _read_raw_json(
     return artifact_store.read_json(uri)
 
 
+def _detect_raw_control_hard_veto(
+    *,
+    gaia_rec: Mapping[str, Any],
+    neo_rec: Mapping[str, Any],
+    allwise: Mapping[str, Any],
+    leg_rec: Mapping[str, Any],
+    rad_rec: Mapping[str, Any],
+    meta: Mapping[str, Any],
+    ph_qual: str | None,
+) -> bool:
+    """Return True when raw Plane A control diagnostics trigger any calibrated hard veto."""
+    raw_cc: Any = None
+    for src in (neo_rec, allwise, meta):
+        candidate_cc = src.get("cc_flags")
+        if candidate_cc not in (None, ""):
+            raw_cc = candidate_cc
+            break
+    if raw_cc is not None:
+        cc_text = "0000" if str(raw_cc).strip() == "0" else str(raw_cc).strip()
+        if len(cc_text) == 4:
+            for idx, ch in enumerate(cc_text):
+                if (
+                    ph_qual is not None
+                    and len(ph_qual) > idx
+                    and ph_qual[idx].upper() in WISE_NON_DETECTION_QUAL
+                ):
+                    continue
+                if ch.upper() in _HARD_WISE_CC_CODES:
+                    return True
+
+    ext_flg = _finite_int(
+        neo_rec.get("ext_flg")
+        if neo_rec.get("ext_flg") is not None
+        else (
+            allwise.get("ext_flg") if allwise.get("ext_flg") is not None else meta.get("ext_flag")
+        )
+    )
+    if ext_flg is not None and ext_flg >= 2:
+        return True
+
+    unwise_shift = _first_finite_float(
+        neo_rec.get("unwise_w2_minus_w1_arcsec"),
+        meta.get("unwise_w2_minus_w1_arcsec"),
+    )
+    unwise_sig = _first_finite_float(
+        neo_rec.get("unwise_w2_minus_w1_sigma"),
+        meta.get("unwise_w2_minus_w1_sigma"),
+    )
+    if (
+        unwise_shift is not None
+        and unwise_sig is not None
+        and unwise_shift >= 0.15
+        and unwise_sig >= 3.0
+    ):
+        return True
+
+    snr_5as = _first_finite_float(
+        rad_rec.get("peak_snr_5arcsec"),
+        rad_rec.get("radio_peak_snr_5arcsec"),
+        meta.get("radio_peak_snr_5arcsec"),
+    )
+    if snr_5as is not None:
+        if snr_5as >= 5.0:
+            return True
+    elif bool(rad_rec.get("radio_detected_5sigma")):
+        rad_off = _finite_float(rad_rec.get("peak_offset_arcsec"))
+        if rad_off is None or rad_off <= 5.0:
+            return True
+
+    nb3 = _finite_float(gaia_rec.get("neighbor_flux_ratio_3arcsec"))
+    if nb3 is not None and nb3 >= 0.05:
+        return True
+
+    if bool(leg_rec.get("euclid_mer_neighbor_within_1p5arcsec")):
+        return True
+
+    ruwe = _first_finite_float(gaia_rec.get("ruwe"), meta.get("ruwe"))
+    if ruwe is not None and ruwe >= 2.5:
+        return True
+
+    ipd = _first_finite_float(gaia_rec.get("ipd_frac_multi_peak"), meta.get("ipd_frac_multi_peak"))
+    return ipd is not None and ipd >= 10.0
+
+
 def extract_calibration_samples(
     candidates: Sequence[CandidateRecord],
     artifact_store: ArtifactStore,
     run_id: str,
     *,
     staged_input_dir: Path | None = None,
+    packets: Mapping[str, EvidencePacket] | None = None,
 ) -> list[ControlCalibrationSample]:
-    """Extract deterministic ``ControlCalibrationSample`` records from harvested Plane A data."""
+    """Extract deterministic ``ControlCalibrationSample`` records from harvested Plane A/B data."""
     out: list[ControlCalibrationSample] = []
     for cand in candidates:
         meta = cand.metadata
+        pkt = packets.get(cand.candidate_id) if packets is not None else None
         gaia_rec = _first_record(
             _read_raw_json(artifact_store, run_id, cand.candidate_id, "gaia_dr4")
         )
         neo_rec = _first_record(
             _read_raw_json(artifact_store, run_id, cand.candidate_id, "neowise")
+        )
+        leg_rec = _first_record(
+            _read_raw_json(artifact_store, run_id, cand.candidate_id, "legacy_dr10")
+        )
+        rad_rec = _first_record(
+            _read_raw_json(artifact_store, run_id, cand.candidate_id, "radio_cutout")
         )
         allwise = dict(neo_rec["allwise"]) if isinstance(neo_rec.get("allwise"), dict) else {}
         lc_stats = (
@@ -687,10 +843,13 @@ def extract_calibration_samples(
                 break
 
         raw_ph_qual = neo_rec.get("ph_qual") or allwise.get("ph_qual") or meta.get("ph_qual")
-        ph_qual = (
-            str(raw_ph_qual).strip()
+        cleaned_ph_qual = (
+            str(raw_ph_qual).strip().upper()
             if isinstance(raw_ph_qual, str) and raw_ph_qual.strip()
             else None
+        )
+        ph_qual = (
+            cleaned_ph_qual if (cleaned_ph_qual is not None and len(cleaned_ph_qual) == 4) else None
         )
 
         w1_err = _first_finite_float(
@@ -705,11 +864,7 @@ def extract_calibration_samples(
             lc_stats.get("w1_weighted_mean_mag"),
             meta.get("w1mpro"),
         )
-        w1_mag = (
-            w1_raw
-            if w1_raw is not None and (_is_wise_detection(ph_qual, 0, w1_err) or ph_qual is None)
-            else None
-        )
+        w1_mag = w1_raw if (w1_raw is not None and is_wise_detection(ph_qual, 0, w1_err)) else None
 
         w2_err = _first_finite_float(
             allwise.get("w2sigmpro"),
@@ -723,11 +878,7 @@ def extract_calibration_samples(
             lc_stats.get("w2_weighted_mean_mag"),
             meta.get("w2mpro"),
         )
-        w2_mag = (
-            w2_raw
-            if w2_raw is not None and (_is_wise_detection(ph_qual, 1, w2_err) or ph_qual is None)
-            else None
-        )
+        w2_mag = w2_raw if (w2_raw is not None and is_wise_detection(ph_qual, 1, w2_err)) else None
 
         w3_err = _first_finite_float(
             allwise.get("w3sigmpro"),
@@ -735,15 +886,76 @@ def extract_calibration_samples(
             meta.get("w3sigmpro"),
             meta.get("w3mpro_error"),
         )
+        w3_snr = _first_finite_float(
+            allwise.get("w3snr"),
+            neo_rec.get("w3snr"),
+            meta.get("w3_snr"),
+            meta.get("w3snr"),
+        )
+        if w3_snr is None and w3_err is not None and w3_err > 0.0:
+            w3_snr = FLUX_TO_MAG_ERR_FACTOR / w3_err
         w3_raw = _first_finite_float(
             neo_rec.get("w3mpro"),
             allwise.get("w3mpro"),
             meta.get("w3mpro"),
         )
-        w3_mag = w3_raw if (w3_raw is not None and _is_wise_detection(ph_qual, 2, w3_err)) else None
+        w3_is_ab = is_wise_detection(
+            ph_qual,
+            2,
+            w3_err,
+            allowed_qual=WISE_SNR3_PH_QUAL,
+            require_ph_qual=True,
+        ) and (w3_snr is None or w3_snr >= 3.0)
+        w3_mag = w3_raw if (w3_raw is not None and w3_is_ab) else None
+
+        if pkt is not None:
+            is_hard_vetoed = any(r.triggered_mimic for r in pkt.falsifier_results)
+            has_sed_excess = "sed_grid_bic:EXCESS_REQUIRED" in pkt.flags
+        else:
+            is_hard_vetoed = _detect_raw_control_hard_veto(
+                gaia_rec=gaia_rec,
+                neo_rec=neo_rec,
+                allwise=allwise,
+                leg_rec=leg_rec,
+                rad_rec=rad_rec,
+                meta=meta,
+                ph_qual=ph_qual,
+            )
+            has_sed_excess = False
+            if staged_input_dir is not None:
+                phot_file = staged_input_dir / cand.candidate_id / PHOTOMETRY_FILE
+                if phot_file.is_file():
+                    try:
+                        raw_phot = json.loads(phot_file.read_text(encoding="utf-8"))
+                        phot_pts = (
+                            raw_phot.get("photometry") if isinstance(raw_phot, dict) else raw_phot
+                        )
+                        if isinstance(phot_pts, list) and len(phot_pts) >= 5:
+                            sed_out = fit_sed_grid_bic(
+                                SedInput(
+                                    candidate_id=cand.candidate_id,
+                                    photometry=phot_pts,
+                                    compare_mimic_models=False,
+                                    calibration_mode=True,
+                                    bp_rp=bp_rp
+                                    if bp_rp is not None and -1.0 <= bp_rp <= 6.0
+                                    else None,
+                                )
+                            )
+                            has_sed_excess = "EXCESS_REQUIRED" in sed_out.flags
+                    except Exception:
+                        pass
 
         resid_snr: float | None = None
-        if staged_input_dir is not None:
+        resid_bipolar: bool | None = None
+        if pkt is not None and "hotdog_blend_prior.residual_peak_snr" in pkt.metrics:
+            resid_snr = _finite_float(pkt.metrics.get("hotdog_blend_prior.residual_peak_snr"))
+            raw_bip = _finite_float(
+                pkt.metrics.get("hotdog_blend_prior.residual_is_bipolar_dipole")
+            )
+            if raw_bip is not None:
+                resid_bipolar = raw_bip >= 0.5
+        elif staged_input_dir is not None:
             cand_dir = staged_input_dir / cand.candidate_id
             if cand_dir.is_dir():
                 resid_files = sorted(
@@ -752,34 +964,85 @@ def extract_calibration_samples(
                     if p.is_file() and "resid" in p.name.lower()
                 )
                 if resid_files:
-                    snrs: list[float] = []
+                    dipoles = []
                     for r_path in resid_files:
                         band = r_path.name[: -len(CUTOUT_SUFFIX)]
                         scale = infer_pixel_scale_arcsec(band, r_path)
-                        dip = measure_residual_dipole(
-                            load_cutout(r_path),
-                            radius_arcsec=DEFAULT_OPTICAL_OUTER_RADIUS_ARCSEC,
-                            pixel_scale_arcsec=scale,
+                        dipoles.append(
+                            measure_residual_dipole(
+                                load_cutout(r_path),
+                                radius_arcsec=DEFAULT_OPTICAL_OUTER_RADIUS_ARCSEC,
+                                pixel_scale_arcsec=scale,
+                                core_mask_radius_arcsec=DEFAULT_RESIDUAL_CORE_MASK_RADIUS_ARCSEC,
+                            )
                         )
-                        snrs.append(dip.peak_snr)
-                    if snrs:
-                        resid_snr = max(snrs)
+                    if dipoles:
+                        bipolar_dipoles = [d for d in dipoles if d.is_bipolar_dipole]
+                        strongest = max(bipolar_dipoles or dipoles, key=lambda d: d.peak_snr)
+                        resid_snr = strongest.peak_snr
+                        resid_bipolar = strongest.is_bipolar_dipole
 
-        stetson_j = _finite_float(neo_rec.get("stetson_j_w1_w2"))
-        if stetson_j is None:
-            stetson_j = _finite_float(lc_stats.get("stetson_j_w1_w2"))
-        w1_slope = _finite_float(neo_rec.get("w1_slope_mag_yr"))
-        if w1_slope is None:
-            w1_slope = _finite_float(lc_stats.get("w1_slope_mag_yr"))
-        w2_slope = _finite_float(neo_rec.get("w2_slope_mag_yr"))
-        if w2_slope is None:
-            w2_slope = _finite_float(lc_stats.get("w2_slope_mag_yr"))
-        baseline = _finite_float(lc_stats.get("baseline_years"))
-        if baseline is None:
-            baseline = _finite_float(neo_rec.get("baseline_years"))
-        n_clean = _finite_int(lc_stats.get("n_epochs_clean"))
-        if n_clean is None:
-            n_clean = _finite_int(neo_rec.get("n_epochs_clean"))
+        stetson_j: float | None = None
+        w1_slope: float | None = None
+        w2_slope: float | None = None
+        baseline: float | None = None
+        n_clean: int | None = None
+        if pkt is not None and any(k.startswith("variability.") for k in pkt.metrics):
+            stetson_j = _finite_float(pkt.metrics.get("variability.stetson_j_w1_w2"))
+            w1_slope = _finite_float(pkt.metrics.get("variability.w1_slope_mag_yr"))
+            w2_slope = _finite_float(pkt.metrics.get("variability.w2_slope_mag_yr"))
+            baseline = _finite_float(pkt.metrics.get("variability.baseline_years"))
+            n_clean = _finite_int(pkt.metrics.get("variability.n_epochs_clean"))
+        else:
+            var_eval = None
+            if staged_input_dir is not None:
+                cand_dir = staged_input_dir / cand.candidate_id
+                if (cand_dir / VARIABILITY_FILE).is_file():
+                    try:
+                        loaded_var = load_variability(cand_dir)
+                        if loaded_var is not None:
+                            var_eval = evaluate_variability(loaded_var)
+                    except Exception:
+                        var_eval = None
+            if var_eval is None:
+                raw_epochs = neo_rec.get("epochs")
+                if not isinstance(raw_epochs, list):
+                    raw_epochs = lc_stats.get("epochs")
+                if isinstance(raw_epochs, list) and raw_epochs:
+                    try:
+                        var_eval = evaluate_variability(
+                            VariabilityPayload.model_validate(
+                                {
+                                    "epochs": raw_epochs,
+                                    "mad_clip_sigma": DEFAULT_MAD_CLIP_SIGMA,
+                                }
+                            )
+                        )
+                    except Exception:
+                        var_eval = None
+
+            if var_eval is not None:
+                stetson_j = var_eval.stetson_j_w1_w2
+                w1_slope = var_eval.w1_slope_mag_yr
+                w2_slope = var_eval.w2_slope_mag_yr
+                baseline = var_eval.baseline_years
+                n_clean = var_eval.n_epochs_clean
+            else:
+                stetson_j = _finite_float(neo_rec.get("stetson_j_w1_w2"))
+                if stetson_j is None:
+                    stetson_j = _finite_float(lc_stats.get("stetson_j_w1_w2"))
+                w1_slope = _finite_float(neo_rec.get("w1_slope_mag_yr"))
+                if w1_slope is None:
+                    w1_slope = _finite_float(lc_stats.get("w1_slope_mag_yr"))
+                w2_slope = _finite_float(neo_rec.get("w2_slope_mag_yr"))
+                if w2_slope is None:
+                    w2_slope = _finite_float(lc_stats.get("w2_slope_mag_yr"))
+                baseline = _finite_float(lc_stats.get("baseline_years"))
+                if baseline is None:
+                    baseline = _finite_float(neo_rec.get("baseline_years"))
+                n_clean = _finite_int(lc_stats.get("n_epochs_clean"))
+                if n_clean is None:
+                    n_clean = _finite_int(neo_rec.get("n_epochs_clean"))
 
         raw_split = meta.get("split")
         split_str = (
@@ -797,7 +1060,12 @@ def extract_calibration_samples(
                 w1_mag=w1_mag,
                 w2_mag=w2_mag,
                 w3_mag=w3_mag,
+                wise_ph_qual=ph_qual,
+                w3_snr=round(w3_snr, 4) if (w3_snr is not None and w3_snr >= 0.0) else None,
+                is_hard_vetoed=is_hard_vetoed,
+                has_sed_excess=has_sed_excess,
                 residual_peak_snr=resid_snr,
+                residual_is_bipolar_dipole=resid_bipolar,
                 stetson_j_w1_w2=stetson_j,
                 w1_slope_mag_yr=w1_slope,
                 w2_slope_mag_yr=w2_slope,
@@ -812,6 +1080,9 @@ def extract_calibration_samples(
 
 __all__ = [
     "DEFAULT_MIN_DIPOLE_P95_SNR",
+    "MAX_W1_W3_PHOTOSPHERE_DEVIATION_MAG",
+    "WISE_NON_DETECTION_QUAL",
+    "WISE_SNR3_PH_QUAL",
     "CalibrationCohortSummary",
     "CalibrationReference",
     "ClopperPearsonSummary",
@@ -823,6 +1094,7 @@ __all__ = [
     "fit_color_locus",
     "fit_residual_dipole_g_bins",
     "fit_variability_control_ref",
+    "is_wise_detection",
     "load_calibration_reference",
     "save_calibration_reference",
     "summarize_false_positive_rate",

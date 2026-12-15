@@ -23,11 +23,15 @@ from astrav.core.settings import AstraSettings, StorageSettings, SurveySettings
 from astrav.guardrails import ASTROMETRY_FILE, BLEND_FILE, PHOTOMETRY_FILE, VARIABILITY_FILE
 from astrav.guardrails.cli import run_batch as run_plane_b_batch
 from astrav.pipeline.calibration import (
+    WISE_SNR3_PH_QUAL,
     ControlCalibrationSample,
     clopper_pearson_interval,
     clopper_pearson_upper_bound,
     extract_calibration_samples,
     fit_calibration_reference,
+    fit_color_locus,
+    fit_residual_dipole_g_bins,
+    is_wise_detection,
     load_calibration_reference,
     save_calibration_reference,
     summarize_false_positive_rate,
@@ -44,6 +48,7 @@ from astrav.pipeline.staging import (
     SUB_SOURCE_HEALTH_GATE_FILE,
     SubSourceHealthGateError,
     check_sub_source_health,
+    classify_calibrated_disposition,
     execute_plane_b_batch,
     stage_plane_b_batch,
     summarize_sub_source_health,
@@ -1018,3 +1023,595 @@ def test_eb_classification_and_euclid_mer_neighbor_forwarding(tmp_path: Path) ->
     assert "hotdog_blend_prior:SOFT_SIMBAD_ACTIVE_OTYPE" in pkt.flags
     assert "hotdog_blend_prior:EUCLID_NEIGHBOR_1P5ARCSEC" in pkt.flags
     assert any(r.triggered_mimic for r in pkt.falsifier_results)
+
+
+def test_unified_is_wise_detection_and_clean_w1_w3_locus_with_pm_fallback() -> None:
+    """``is_wise_detection`` rejects upper limits and ``fit_color_locus`` keeps clean W3 stars."""
+    from astrav.guardrails.photometry import (
+        DEFAULT_LOCUS_W1_W3_SIGMA,
+        interpolate_pecaut_mamajek,
+    )
+    from astrav.pipeline import staging as staging_mod
+
+    assert staging_mod._is_wise_detection is is_wise_detection
+    assert is_wise_detection("AABU", 2, 0.08) is True
+    assert is_wise_detection("AAUU", 2, 0.05) is False
+    assert is_wise_detection("AAXU", 2, 0.05) is False
+    assert is_wise_detection("AACU", 2, 0.25, allowed_qual=WISE_SNR3_PH_QUAL) is False
+    assert is_wise_detection("AABU", 2, 0.25, allowed_qual=WISE_SNR3_PH_QUAL) is True
+    assert is_wise_detection(None, 2, 0.08, require_ph_qual=True) is False
+    assert is_wise_detection(None, 2, 0.08, require_ph_qual=False) is True
+
+    samples: list[ControlCalibrationSample] = []
+    # Lower BP-RP bin (~0.70..0.85): 6 clean ph_qual[2] in ('A','B') photospheres + contaminated.
+    for i in range(6):
+        bprp = 0.70 + 0.025 * i
+        pm = interpolate_pecaut_mamajek(bprp)
+        w1 = 11.40
+        samples.append(
+            ControlCalibrationSample(
+                candidate_id=f"CLEAN_BLUE_{i:02d}",
+                source_catalog="gaia_dr4_control_500",
+                split="calibrate",
+                bp_rp=round(bprp, 4),
+                g_mag=12.6,
+                ks_mag=round(w1 + pm.ks_minus_w1, 4),
+                w1_mag=w1,
+                w2_mag=round(w1 + pm.ks_minus_w1 - pm.ks_minus_w2, 4),
+                w3_mag=round(w1 - (pm.w1_minus_w3 + 0.04), 4),
+                wise_ph_qual="AABU" if i % 2 == 0 else "AAAU",
+                w3_snr=6.5,
+            )
+        )
+    # Upper BP-RP bin (~1.20..1.45): only contaminated W3 points ('C', 'U', vetoed, Malmquist +1.6).
+    contaminated_specs = [
+        ("AACU", 2.4, False, False, 1.45),
+        ("AAUU", 1.2, False, False, 1.80),
+        ("AABU", 4.1, True, False, 1.55),
+        ("AABU", 4.2, False, True, 1.35),
+        ("AABU", 3.6, False, False, 1.75),
+        ("AABU", 2.8, False, False, 0.05),
+    ]
+    for j, (qual, snr3, vetoed, sed_exc, w1_w3_val) in enumerate(contaminated_specs):
+        bprp = 1.20 + 0.04 * j
+        pm = interpolate_pecaut_mamajek(bprp)
+        w1 = 13.50
+        samples.append(
+            ControlCalibrationSample(
+                candidate_id=f"CONTAM_RED_{j:02d}",
+                source_catalog="gaia_dr4_control_500",
+                split="calibrate",
+                bp_rp=round(bprp, 4),
+                g_mag=15.1,
+                ks_mag=round(w1 + pm.ks_minus_w1, 4),
+                w1_mag=w1,
+                w2_mag=round(w1 + pm.ks_minus_w1 - pm.ks_minus_w2, 4),
+                w3_mag=round(w1 - w1_w3_val, 4),
+                wise_ph_qual=qual,
+                w3_snr=snr3,
+                is_hard_vetoed=vetoed,
+                has_sed_excess=sed_exc,
+            )
+        )
+
+    locus = fit_color_locus(samples, n_knots=2, min_bin_points=5)
+    assert len(locus.knots) == 2
+    blue_knot, red_knot = locus.knots
+    blue_pm = interpolate_pecaut_mamajek(blue_knot.bp_rp)
+    red_pm = interpolate_pecaut_mamajek(red_knot.bp_rp)
+    # Blue bin fits the 6 clean A/B photospheres shifted by +0.04 mag from PM.
+    assert blue_knot.w1_w3_median == pytest.approx(blue_pm.w1_minus_w3 + 0.04, abs=0.02)
+    # Red bin has 0 clean photospheres (< min_bin_points=5) -> exact Pecaut-Mamajek fallback.
+    assert red_knot.w1_w3_median == pytest.approx(red_pm.w1_minus_w3, abs=1e-6)
+    assert red_knot.w1_w3_sigma == pytest.approx(DEFAULT_LOCUS_W1_W3_SIGMA, abs=1e-6)
+
+
+def test_core_masked_bipolar_dipole_g_bins_and_mad_clipped_epochs_variability_ref(
+    tmp_path: Path,
+) -> None:
+    """Monopole neighbor spikes do not inflate dipole p95 and 5-sigma MAD epochs clip slope p99."""
+    dipole_samples = [
+        ControlCalibrationSample(
+            candidate_id=f"DIP_CTRL_{i:02d}",
+            source_catalog="gaia_dr4_control_500",
+            split="calibrate",
+            bp_rp=0.80,
+            g_mag=14.0 + 0.05 * i,
+            residual_peak_snr=119316.0 if i == 0 else (2.2 + 0.2 * i),
+            residual_is_bipolar_dipole=(i % 3 == 1),
+        )
+        for i in range(10)
+    ]
+    g_bins = fit_residual_dipole_g_bins(dipole_samples, n_bins=1, min_bin_points=3)
+    assert len(g_bins) == 1
+    assert g_bins[0].p95_peak_snr < 6.0
+
+    art = LocalArtifactStore(tmp_path / "runs")
+    run_id = "var_epochs_cal"
+    cands: list[CandidateRecord] = []
+    for idx in range(5):
+        cid = f"VAR_CTRL_{idx:02d}"
+        cands.append(
+            CandidateRecord(
+                candidate_id=cid,
+                ra_deg=60.0 + idx * 0.1,
+                dec_deg=-20.0,
+                source_catalog="gaia_dr4_control_500",
+                metadata={"split": "calibrate"},
+            )
+        )
+        art.write_json(
+            run_id,
+            f"{cid}/raw/gaia_dr4.json",
+            {"status": "OK", "records": [{"phot_g_mean_mag": 13.8, "bp_rp": 0.85}]},
+        )
+        epochs = [
+            {
+                "mjd": 57000.0 + 180.0 * k,
+                "w1_mag": 12.10 + 0.004 * ((k % 3) - 1),
+                "w1_err": 0.025,
+                "w2_mag": 12.12 + 0.0004 * k + (2.8 if (idx == 0 and k == 19) else 0.0),
+                "w2_err": 0.030,
+            }
+            for k in range(20)
+        ]
+        art.write_json(
+            run_id,
+            f"{cid}/raw/neowise.json",
+            {
+                "status": "OK",
+                "records": [
+                    {
+                        "ph_qual": "AAUU",
+                        "w1mpro": 12.10,
+                        "w1sigmpro": 0.024,
+                        "w2mpro": 12.12,
+                        "w2sigmpro": 0.028,
+                        # Unclipped raw slope would be 0.096 mag/yr; 5-sigma MAD epochs clip it.
+                        "w2_slope_mag_yr": 0.096 if idx == 0 else 0.001,
+                        "epochs": epochs,
+                    }
+                ],
+            },
+        )
+
+    extracted = extract_calibration_samples(cands, art, run_id)
+    cal_ref = fit_calibration_reference(extracted, n_color_knots=2, n_dipole_g_bins=1)
+    assert cal_ref.variability_control_ref.w2_abs_slope_p99 is not None
+    assert cal_ref.variability_control_ref.w2_abs_slope_p99 < 0.015
+
+
+def test_strict_k2_fail_closed_coverage_and_physical_dust_gating() -> None:
+    """``classify_calibrated_disposition`` enforces required veto execution and physical dust."""
+    from astrav.core.schemas import EvidencePacket, FalsifierOutput
+
+    full_cov = {
+        "astrometry": "EXECUTED",
+        "photometry": "EXECUTED",
+        "optical_deblending": "EXECUTED",
+        "radio": "EXECUTED",
+        "vetting": "EXECUTED",
+    }
+    base_cand = CandidateRecord(
+        candidate_id="K2_GATE_01",
+        ra_deg=180.0,
+        dec_deg=-10.0,
+        metadata={"modality_coverage": full_cov, "all_required_vetoes_executed": True},
+    )
+    base_pkt = EvidencePacket(
+        candidate=base_cand,
+        run_id="k2_gate_run",
+        survey_statuses={
+            "gaia_dr4": FetchStatus.OK,
+            "neowise": FetchStatus.OK,
+            "legacy_dr10": FetchStatus.OK,
+            "radio_cutout": FetchStatus.OK,
+            "vetting": FetchStatus.OK,
+        },
+        falsifier_results=[
+            FalsifierOutput(
+                falsifier_name="hotdog_blend_prior",
+                candidate_id="K2_GATE_01",
+                passed=True,
+                triggered_mimic=False,
+                metrics={},
+                flags=[],
+                summary="clean",
+            )
+        ],
+        metrics={
+            "sed_grid_bic.sed_physical_dust_valid": 1.0,
+            "sed_grid_bic.best_t_disk_opt_k": 471.5,
+            "sed_grid_bic.excess_only_l_ir_over_l_star": 0.0082,
+            "hotdog_blend_prior.gaia_ruwe": 1.03,
+            "hotdog_blend_prior.gaia_ipd_frac_multi_peak": 0.0,
+        },
+        flags=["sed_grid_bic:EXCESS_REQUIRED", "sed_grid_bic:COLOR_LOCUS_EXCESS"],
+        provenance_numbers={"sed_grid_bic.best_t_disk_opt_k": 471.5},
+        artifact_manifest_sha256="a" * 64,
+    )
+
+    clean_disp = classify_calibrated_disposition(base_pkt)
+    assert clean_disp.disposition == "K2_CLEAN_EDD_CANDIDATE"
+    assert clean_disp.survives_frozen_rules is True
+    assert clean_disp.k2_static_clean is True
+    assert clean_disp.k2_variable_clean is False
+
+    var_pkt = base_pkt.model_copy(
+        update={"flags": [*base_pkt.flags, "variability:VAR_STETSON_J_P99"]}
+    )
+    var_disp = classify_calibrated_disposition(var_pkt)
+    assert var_disp.disposition == "K2_VARIABLE_EDD_CANDIDATE"
+    assert var_disp.k2_static_clean is True
+    assert var_disp.k2_variable_clean is True
+
+    eb_var_pkt = var_pkt.model_copy(
+        update={"flags": [*var_pkt.flags, "variability:VAR_EB_NON_DUST"]}
+    )
+    eb_disp = classify_calibrated_disposition(eb_var_pkt)
+    assert eb_disp.disposition == "K2_CLEAN_EDD_CANDIDATE"
+    assert eb_disp.k2_static_clean is True
+    assert eb_disp.k2_variable_clean is False
+    assert eb_disp.is_eb_non_dust is True
+
+    # Missing or unverified required veto modality blocks K2 survival fail-closed.
+    unv_pkt = var_pkt.model_copy(
+        update={
+            "survey_statuses": {
+                **var_pkt.survey_statuses,
+                "legacy_dr10": FetchStatus.TIMEOUT_UNVERIFIED,
+            }
+        }
+    )
+    unv_disp = classify_calibrated_disposition(
+        unv_pkt,
+        coverage={
+            "modalities": {**full_cov, "optical_deblending": "UNVERIFIED"},
+            "all_required_vetoes_executed": False,
+        },
+    )
+    assert unv_disp.disposition == "INCOMPLETE_VETO_COVERAGE"
+    assert unv_disp.survives_frozen_rules is False
+    assert unv_disp.k2_static_clean is False
+    assert unv_disp.k2_variable_clean is False
+    assert "optical_deblending:UNVERIFIED" in unv_disp.missing_veto_modalities
+
+    # Unphysical cold collapse (T_disk_opt <= 55 K or L_IR/L_* > 1.0) blocks K2 survival.
+    cold_pkt = var_pkt.model_copy(
+        update={
+            "flags": [*var_pkt.flags, "sed_grid_bic:SED_UNPHYSICAL_COLD_COLLAPSE"],
+            "metrics": {
+                **var_pkt.metrics,
+                "sed_grid_bic.sed_physical_dust_valid": 0.0,
+                "sed_grid_bic.best_t_disk_opt_k": 50.0,
+            },
+        }
+    )
+    cold_disp = classify_calibrated_disposition(cold_pkt)
+    assert cold_disp.disposition == "SED_UNPHYSICAL_COLD_COLLAPSE"
+    assert cold_disp.survives_frozen_rules is False
+    assert cold_disp.k2_static_clean is False
+    assert cold_disp.k2_variable_clean is False
+
+
+def test_unwise_xray_radio_5arcsec_epochs_staging_and_tier15_packet_sync(
+    tmp_path: Path,
+) -> None:
+    """Staging forwards unWISE, X-ray, 5-arcsec radio, epochs, and syncs per-star packets."""
+    art = LocalArtifactStore(tmp_path / "runs")
+    blobs = tmp_path / "blobs"
+    blobs.mkdir(parents=True)
+
+    yy, xx = np.indices((24, 24), dtype=np.float32)
+    psf = (100.0 + 700.0 * np.exp(-((xx - 11.5) ** 2 + (yy - 11.5) ** 2) / (2.0 * 1.5**2))).astype(
+        np.float32
+    )
+    opt_hdu = fits.PrimaryHDU(psf)
+    opt_hdu.header["PIXSCALE"] = 0.262
+    opt_fits = blobs / "opt.fits"
+    opt_hdu.writeto(opt_fits)
+
+    ctrl_samples = [
+        ControlCalibrationSample(
+            candidate_id=f"CTRL_S_{i}",
+            source_catalog="gaia_dr4_control_500",
+            split="calibrate",
+            bp_rp=0.70 + 0.15 * i,
+            g_mag=13.5 + 0.2 * i,
+            ks_mag=12.0,
+            w1_mag=11.96,
+            w2_mag=11.98,
+            w3_mag=11.94,
+            wise_ph_qual="AAAU",
+            w3_snr=8.0,
+            residual_peak_snr=2.5,
+            residual_is_bipolar_dipole=True,
+            stetson_j_w1_w2=0.05 * i,
+            w1_slope_mag_yr=0.001 * i,
+            w2_slope_mag_yr=0.001 * i,
+            baseline_years=10.0,
+            n_epochs_clean=180,
+        )
+        for i in range(4)
+    ]
+    cal_ref = fit_calibration_reference(
+        ctrl_samples, n_color_knots=2, n_dipole_g_bins=1, min_bin_points=2
+    )
+
+    run_id = "forward_sync_run"
+    yso_cand = CandidateRecord(
+        candidate_id="YSO_CAND_33",
+        ra_deg=165.0,
+        dec_deg=-60.0,
+        source_catalog="contardo_hogg_2024",
+        metadata={"j_m": 12.10, "h_m": 11.45, "ks_m": 10.85},
+    )
+    unwise_cand = CandidateRecord(
+        candidate_id="UNWISE_CAND_09",
+        ra_deg=210.0,
+        dec_deg=-10.0,
+        source_catalog="contardo_hogg_2024",
+        metadata={"j_m": 13.40, "h_m": 13.05, "ks_m": 12.95},
+    )
+
+    # 1. YSO candidate with eROSITA X-ray luminosity + SIMBAD Em* + strong L_IR/L_* >= 0.05.
+    art.write_json(
+        run_id,
+        "YSO_CAND_33/raw/gaia_dr4.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "ra": 165.0,
+                    "dec": -60.0,
+                    "parallax": 2.5,
+                    "parallax_error": 0.03,
+                    "phot_g_mean_mag": 13.8,
+                    "phot_bp_mean_mag": 14.3,
+                    "phot_rp_mean_mag": 13.1,
+                    "bp_rp": 1.20,
+                    "ruwe": 1.05,
+                }
+            ],
+        },
+    )
+    art.write_json(
+        run_id,
+        "YSO_CAND_33/raw/neowise.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "ph_qual": "AAAA",
+                    "w1mpro": 9.80,
+                    "w1sigmpro": 0.023,
+                    "w2mpro": 8.95,
+                    "w2sigmpro": 0.021,
+                    "w3mpro": 6.80,
+                    "w3sigmpro": 0.018,
+                    "w4mpro": 4.90,
+                    "w4sigmpro": 0.030,
+                }
+            ],
+        },
+    )
+    art.write_json(
+        run_id,
+        "YSO_CAND_33/raw/legacy_dr10.json",
+        {
+            "status": "OK",
+            "records": [{"best_tier": "legacy_dr10", "optical_tier": "legacy_dr10"}],
+            "artifacts": {"optical_fits": str(opt_fits)},
+        },
+    )
+    art.write_json(
+        run_id,
+        "YSO_CAND_33/raw/vetting.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "xray_detected": True,
+                    "erosita_de_dr2": {
+                        "covered": True,
+                        "status": "OK",
+                        "match_count": 1,
+                        "matches": [{"det_like_0": 102.64, "ml_flux_1": 1.103e-13}],
+                    },
+                    "simbad_otypes": ["Em*"],
+                    "simbad_bibcodes": ["2018A&A...620A.172Z"],
+                    "sub_statuses": {"erosita_de_dr2": "OK", "simbad": "OK"},
+                }
+            ],
+        },
+    )
+
+    # 2. Chromatic unWISE W1->W2 shift + off-source 8.2" radio (5" SNR < 5) + raw NEOWISE epochs.
+    art.write_json(
+        run_id,
+        "UNWISE_CAND_09/raw/gaia_dr4.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "ra": 210.0,
+                    "dec": -10.0,
+                    "parallax": 1.5,
+                    "parallax_error": 0.04,
+                    "phot_g_mean_mag": 14.6,
+                    "phot_bp_mean_mag": 15.0,
+                    "phot_rp_mean_mag": 14.05,
+                    "bp_rp": 0.95,
+                    "ruwe": 1.02,
+                }
+            ],
+        },
+    )
+    art.write_json(
+        run_id,
+        "UNWISE_CAND_09/raw/neowise.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "ph_qual": "AAAA",
+                    "w1mpro": 12.80,
+                    "w1sigmpro": 0.025,
+                    "w2mpro": 12.55,
+                    "w2sigmpro": 0.027,
+                    "w3mpro": 10.10,
+                    "w3sigmpro": 0.065,
+                    "w4mpro": 7.60,
+                    "w4sigmpro": 0.140,
+                    "unwise_w1_offset_arcsec": 0.22,
+                    "unwise_w2_offset_arcsec": 1.34,
+                    "unwise_w2_minus_w1_arcsec": 1.18,
+                    "unwise_w2_minus_w1_sigma": 6.45,
+                    "epochs": [
+                        {
+                            "mjd": 57000.0 + 180.0 * k,
+                            "w1_mag": 12.80 + 0.01 * ((k % 2) - 0.5),
+                            "w1_err": 0.025,
+                            "w2_mag": 12.55 + 0.01 * ((k % 2) - 0.5),
+                            "w2_err": 0.028,
+                        }
+                        for k in range(12)
+                    ],
+                }
+            ],
+        },
+    )
+    art.write_json(
+        run_id,
+        "UNWISE_CAND_09/raw/legacy_dr10.json",
+        {
+            "status": "OK",
+            "records": [{"best_tier": "legacy_dr10", "optical_tier": "legacy_dr10"}],
+            "artifacts": {"optical_fits": str(opt_fits)},
+        },
+    )
+    art.write_json(
+        run_id,
+        "UNWISE_CAND_09/raw/radio_cutout.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "primary_survey": "racs",
+                    "peak_snr": 6.25,
+                    "peak_snr_5arcsec": 2.15,
+                    "peak_offset_arcsec": 8.20,
+                    "radio_detected_5sigma": False,
+                }
+            ],
+            "artifacts": {"radio_fits": str(opt_fits)},
+        },
+    )
+
+    run_dir = tmp_path / "runs" / run_id
+    # Seed a stale packet + downstream tier2_agents file to verify invalidation on update.
+    stale_tier15 = run_dir / "YSO_CAND_33" / "tier15_physics" / "evidence_packet.json"
+    stale_tier15.parent.mkdir(parents=True, exist_ok=True)
+    stale_tier15.write_text('{"stale": true}\n', encoding="utf-8")
+    stale_tier2 = run_dir / "YSO_CAND_33" / "tier2_agents" / "clearance.json"
+    stale_tier2.parent.mkdir(parents=True, exist_ok=True)
+    stale_tier2.write_text('{"stale_agent": true}\n', encoding="utf-8")
+
+    in_dir = run_dir / "sandbox_in"
+    out_dir = run_dir / "sandbox_out"
+    req = stage_plane_b_batch(
+        run_id=run_id,
+        candidates=[yso_cand, unwise_cand],
+        artifact_store=art,
+        input_dir=in_dir,
+        output_dir=out_dir,
+        calibration_ref=cal_ref,
+    )
+
+    yso_blend = json.loads((in_dir / "YSO_CAND_33" / BLEND_FILE).read_text(encoding="utf-8"))
+    assert yso_blend["xray_detected"] is True
+    assert yso_blend["xray_det_like"] == pytest.approx(102.64)
+    assert yso_blend["xray_lum_erg_s"] > 1.0e29
+    assert yso_blend["simbad_otype"] == "Em*"
+    assert yso_blend["excess_l_ir_over_l_star"] > 0.05
+    assert req.candidates[0].metadata["vetting_summary"]["simbad_bibcodes"] == [
+        "2018A&A...620A.172Z"
+    ]
+
+    unw_blend = json.loads((in_dir / "UNWISE_CAND_09" / BLEND_FILE).read_text(encoding="utf-8"))
+    assert unw_blend["unwise_w1_offset_arcsec"] == pytest.approx(0.22)
+    assert unw_blend["unwise_w2_offset_arcsec"] == pytest.approx(1.34)
+    assert unw_blend["unwise_w2_minus_w1_arcsec"] == pytest.approx(1.18)
+    assert unw_blend["unwise_w2_minus_w1_sigma"] == pytest.approx(6.45)
+    assert unw_blend["w3_minus_w4_mag"] == pytest.approx(2.50)
+    assert unw_blend["radio_peak_offset_arcsec"] == pytest.approx(8.20)
+    assert unw_blend["radio_peak_snr_5arcsec"] == pytest.approx(2.15)
+
+    unw_var = json.loads((in_dir / "UNWISE_CAND_09" / VARIABILITY_FILE).read_text(encoding="utf-8"))
+    assert unw_var["mad_clip_sigma"] == pytest.approx(5.0)
+    assert len(unw_var["epochs"]) == 12
+
+    packets, _ = execute_plane_b_batch(req, _FastInProcessSandboxRunner(), artifact_store=art)
+    assert "hotdog_blend_prior:AUTO_MIMIC_CLASS_II_YSO" in packets["YSO_CAND_33"].flags
+    assert "hotdog_blend_prior:AUTO_MIMIC_UNWISE_CHROMATIC_BLEND" in packets["UNWISE_CAND_09"].flags
+    assert "hotdog_blend_prior:AUTO_MIMIC_RADIO_AGN" not in packets["UNWISE_CAND_09"].flags
+
+    # Per-star tier15_physics/evidence_packet.json matches sandbox_out/evidence_packets/<id>.json.
+    for cid in ("YSO_CAND_33", "UNWISE_CAND_09"):
+        batch_bytes = (out_dir / "evidence_packets" / f"{cid}.json").read_bytes()
+        tier15_bytes = (run_dir / cid / "tier15_physics" / "evidence_packet.json").read_bytes()
+        assert tier15_bytes == batch_bytes
+    assert not stale_tier2.exists()
+
+
+def test_integer_zero_cc_flags_preserved_over_stale_metadata_fallback(tmp_path: Path) -> None:
+    """Integer ``cc_flags = 0`` in ``neowise.json`` normalizes to ``'0000'`` without fallback."""
+    art = LocalArtifactStore(tmp_path / "runs")
+    run_id = "int_zero_cc_run"
+    cand = CandidateRecord(
+        candidate_id="CTRL_CC_INT0",
+        ra_deg=45.0,
+        dec_deg=-15.0,
+        source_catalog="gaia_dr4_control_500",
+        # Stale metadata contamination flag must NOT override integer 0 in neowise.json.
+        metadata={"split": "calibrate", "cc_flags": "DDDD"},
+    )
+    art.write_json(
+        run_id,
+        "CTRL_CC_INT0/raw/gaia_dr4.json",
+        {"status": "OK", "records": [{"phot_g_mean_mag": 13.5, "bp_rp": 0.80}]},
+    )
+    art.write_json(
+        run_id,
+        "CTRL_CC_INT0/raw/neowise.json",
+        {
+            "status": "OK",
+            "records": [
+                {
+                    "ph_qual": "AAAU",
+                    "cc_flags": 0,
+                    "w1mpro": 12.0,
+                    "w1sigmpro": 0.023,
+                    "w2mpro": 12.02,
+                    "w2sigmpro": 0.024,
+                    "w3mpro": 11.98,
+                    "w3sigmpro": 0.060,
+                }
+            ],
+        },
+    )
+
+    samples = extract_calibration_samples([cand], art, run_id)
+    assert len(samples) == 1
+    assert samples[0].is_hard_vetoed is False
+
+    in_dir = tmp_path / "int_zero_cc_in"
+    stage_plane_b_batch(
+        run_id=run_id,
+        candidates=[cand],
+        artifact_store=art,
+        input_dir=in_dir,
+        output_dir=tmp_path / "int_zero_cc_out",
+    )
+    blend_doc = json.loads((in_dir / "CTRL_CC_INT0" / BLEND_FILE).read_text(encoding="utf-8"))
+    assert blend_doc["wise_cc_flags"] == "0000"

@@ -28,6 +28,7 @@ from astrav.guardrails.cutouts import (
     compute_cutout_metrics,
     detect_off_source_residuals,
     detect_optical_secondary_peaks,
+    has_zero_masked_core,
     infer_pixel_scale_arcsec,
     load_cutout,
     measure_residual_dipole,
@@ -367,15 +368,16 @@ def test_flux_is_background_invariant(amplitude: float, background: float) -> No
 
 
 def test_measure_residual_dipole_bipolar_vs_one_sided_and_radius_cap() -> None:
-    # 64x64 stamp at 0.262"/px -> 6.0" = 22.9 px around center (31.5, 31.5).
+    # 64x64 at 0.262"/px: 6.0" = 22.9 px around (31.5, 31.5), core mask 1.5" = 5.7 px.
     noise = pattern_noise(side=64, seed=4)
     bipolar = (
         noise
-        + gaussian_image(33.5, 31.5, 120.0, background=0.0, side=64, sigma=1.4)
-        - gaussian_image(29.5, 31.5, 110.0, background=0.0, side=64, sigma=1.4)
+        + gaussian_image(39.5, 31.5, 120.0, background=0.0, side=64, sigma=1.4)
+        - gaussian_image(23.5, 31.5, 110.0, background=0.0, side=64, sigma=1.4)
     )
     dip = measure_residual_dipole(bipolar, radius_arcsec=6.0, pixel_scale_arcsec=0.262)
     assert dip.is_bipolar_dipole is True
+    assert dip.core_mask_radius_arcsec == pytest.approx(1.5)
     assert 0.7 <= dip.dipole_ratio <= 1.2
     assert dip.peak_amplitude > 90.0
     assert dip.peak_snr > 20.0
@@ -436,3 +438,100 @@ def test_detect_optical_secondary_peaks_enforces_6arcsec_cap_and_5pct_ratio(tmp_
     assert infer_pixel_scale_arcsec(
         "custom_opt", None, fallback_scale_arcsec=0.50
     ) == pytest.approx(0.50, rel=1e-6)
+
+
+def test_measure_residual_dipole_masks_central_saturated_core() -> None:
+    noise = pattern_noise(side=64, seed=9)
+    # Huge negative saturation crater inside r <= 1.5" (5.7 px at 0.262"/px).
+    crater = noise - gaussian_image(31.5, 31.5, 10000.0, background=0.0, side=64, sigma=1.0)
+    masked = measure_residual_dipole(crater, radius_arcsec=6.0, pixel_scale_arcsec=0.262)
+    assert masked.peak_snr < 10.0
+    assert masked.is_bipolar_dipole is False
+
+    # Legacy unmasked call (core_mask_radius_arcsec=0.0) still sees the central crater.
+    unmasked = measure_residual_dipole(
+        crater, radius_arcsec=6.0, pixel_scale_arcsec=0.262, core_mask_radius_arcsec=0.0
+    )
+    assert unmasked.peak_snr > 500.0
+    assert unmasked.is_bipolar_dipole is False
+
+    # Real off-core bipolar dipole at ~2.5" (~9.5 px) is detected despite central crater.
+    crater_plus_dipole = (
+        crater
+        + gaussian_image(41.0, 31.5, 150.0, background=0.0, side=64, sigma=1.4)
+        - gaussian_image(22.0, 31.5, 140.0, background=0.0, side=64, sigma=1.4)
+    )
+    detected = measure_residual_dipole(
+        crater_plus_dipole, radius_arcsec=6.0, pixel_scale_arcsec=0.262
+    )
+    assert detected.is_bipolar_dipole is True
+    assert detected.peak_snr > 25.0
+
+
+def test_detect_optical_secondary_peaks_masks_saturated_core_rings() -> None:
+    noise = pattern_noise(side=96, seed=11)
+    # 1. Zero-clipped saturated center with DECam i-band ring at 1.75" (6.68 px at 0.262"/px).
+    zero_clipped = gaussian_image(47.5, 47.5, 4000.0, background=100.0, side=96, sigma=2.5) + noise
+    zero_clipped += gaussian_image(54.2, 47.5, 600.0, background=0.0, side=96, sigma=1.1)
+    zero_clipped[46:50, 46:50] = 0.0
+    res_zc = detect_optical_secondary_peaks(
+        zero_clipped, max_radius_arcsec=6.0, pixel_scale_arcsec=0.262, min_flux_ratio=0.05
+    )
+    assert res_zc.saturated_core_masked is True
+    assert res_zc.n_peaks == 0
+
+    # Real companion at 3.5" (13.4 px) outside the 2.0" saturated mask IS still detected.
+    zero_clipped_plus_comp = zero_clipped + gaussian_image(
+        60.9, 47.5, 500.0, background=0.0, side=96, sigma=1.2
+    )
+    res_comp = detect_optical_secondary_peaks(
+        zero_clipped_plus_comp, max_radius_arcsec=6.0, pixel_scale_arcsec=0.262, min_flux_ratio=0.05
+    )
+    assert res_comp.saturated_core_masked is True
+    assert res_comp.n_peaks == 1
+    assert res_comp.min_offset_arcsec is not None and 3.0 <= res_comp.min_offset_arcsec <= 4.0
+
+    # 2. Flat-top clipped saturation plateau + ring peak at 1.75".
+    flat_top = (
+        np.minimum(
+            gaussian_image(47.5, 47.5, 80000.0, background=100.0, side=96, sigma=2.5),
+            30000.0,
+        )
+        + gaussian_image(54.2, 47.5, 4000.0, background=0.0, side=96, sigma=1.0)
+        + noise
+    )
+    res_ft = detect_optical_secondary_peaks(
+        flat_top, max_radius_arcsec=6.0, pixel_scale_arcsec=0.262, min_flux_ratio=0.05
+    )
+    assert res_ft.saturated_core_masked is True
+    assert res_ft.n_peaks == 0
+
+    # 3. Unsaturated star is NOT flagged as saturated_core_masked.
+    clean_star = gaussian_image(47.5, 47.5, 1000.0, background=100.0, side=96) + noise
+    res_clean = detect_optical_secondary_peaks(
+        clean_star, max_radius_arcsec=6.0, pixel_scale_arcsec=0.262, min_flux_ratio=0.05
+    )
+    assert res_clean.saturated_core_masked is False
+
+
+def test_zero_masked_core_detection_and_falsifier_flag(tmp_path: Path) -> None:
+    # CH24_44-like Euclid VIS stamp with 7x7 literal 0.0 core surrounded by star wings.
+    euclid = gaussian_image(
+        31.5, 31.5, 1200.0, background=50.0, side=64, sigma=3.5
+    ) + pattern_noise(side=64, seed=5)
+    euclid[28:35, 28:35] = 0.0
+    assert has_zero_masked_core(euclid) is True
+
+    # Normal star and all-NaN cutouts do not trigger zero-masked core.
+    normal = gaussian_image(31.5, 31.5, 1200.0, background=50.0, side=64) + pattern_noise(
+        side=64, seed=5
+    )
+    assert has_zero_masked_core(normal) is False
+    assert has_zero_masked_core(np.full((32, 32), np.nan)) is False
+
+    cand = CandidateRecord(candidate_id="ch24_44_like", ra_deg=12.0, dec_deg=-30.0)
+    write_fits_fz(tmp_path / "euclid_vis.fits.fz", np.rint(euclid).astype(np.int32))
+    out = CutoutApertureFalsifier().run(cand, tmp_path)
+    assert out.passed is False
+    assert "ZERO_MASKED_CORE:euclid_vis" in out.flags
+    assert out.metrics["euclid_vis.zero_masked_core"] == 1.0

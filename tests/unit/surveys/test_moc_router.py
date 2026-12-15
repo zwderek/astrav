@@ -10,12 +10,18 @@ from astropy.coordinates import SkyCoord
 
 from astrav.surveys.moc_router import (
     EUCLID_DR1_MOC_FILENAME,
+    LEGACY_DR10_MOC_FILENAME,
     LOTSS_DR2_MOC_FILENAME,
+    UKIDSS_LAS_MOC_FILENAME,
     MocSurveyRouter,
+    ensure_legacy_dr10_moc,
     ensure_lotss_dr2_moc,
+    ensure_ukidss_las_moc,
     icrs_to_galactic,
     load_euclid_dr1_moc,
+    load_legacy_dr10_moc,
     load_lotss_dr2_moc,
+    load_ukidss_las_moc,
 )
 
 EXPECTED_SURVEYS = [
@@ -108,3 +114,61 @@ def test_lotss_dr2_moc_routing_and_offline_fallback(tmp_path: Path) -> None:
     # Northern dec > 0 target outside the LoTSS DR2 footprint must NOT be routed to LoTSS.
     assert router.covers("lotss", 10.0, 25.0) is False
     assert router.covers("lotss", 180.0, -10.0) is False
+
+
+@pytest.mark.unit
+def test_ukidss_las_moc_routing_and_offline_fallback(tmp_path: Path) -> None:
+    """Cached UKIDSS LAS MOC gates dec > 0 NIR routing while preserving VHS dec <= 0."""
+    assert (
+        ensure_ukidss_las_moc(tmp_path, url="http://127.0.0.1:1/unreachable.fits", timeout_s=0.2)
+        is None
+    )
+    assert load_ukidss_las_moc(tmp_path) is None
+
+    # Without cached MOC, offline fallback uses dec <= 60.
+    fallback_router = MocSurveyRouter.with_default_surveys(moc_dir=tmp_path)
+    assert fallback_router.covers("vhs_ukidss", 282.9, 50.98) is True
+
+    # With cached UKIDSS LAS MOC covering a 2-deg cone around (5.0, 12.0), northern stars
+    # outside the MOC return False while southern VHS targets (dec <= 0) remain True.
+    ukidss_cone = MocSurveyRouter.cone_moc(5.0, 12.0, 2.0, max_depth=8)
+    ukidss_path = tmp_path / UKIDSS_LAS_MOC_FILENAME
+    ukidss_cone.save(str(ukidss_path), format="fits", overwrite=True)
+
+    assert load_ukidss_las_moc(tmp_path) is not None
+    assert ensure_ukidss_las_moc(tmp_path) == ukidss_path
+
+    router = MocSurveyRouter.with_default_surveys(moc_dir=tmp_path)
+    assert router.covers("vhs_ukidss", 5.0, 12.0) is True
+    assert router.covers("vhs_ukidss", 282.9, 50.98) is False
+    assert router.covers("vhs_ukidss", 181.14, -35.06) is True
+
+
+@pytest.mark.unit
+def test_legacy_dr10_moc_and_offline_fallback_latitude_guard(tmp_path: Path) -> None:
+    """Cached Legacy DR10 MOC routes exactly; offline fallback enforces |b| > 17.5 deg."""
+    assert (
+        ensure_legacy_dr10_moc(tmp_path, url="http://127.0.0.1:1/unreachable.fits", timeout_s=0.2)
+        is None
+    )
+    assert load_legacy_dr10_moc(tmp_path) is None
+
+    # Offline fallback excludes low-|b| (10 < |b| <= 17.5) stars and includes high-|b| stars.
+    fallback_router = MocSurveyRouter.with_default_surveys(moc_dir=tmp_path)
+    low_b = SkyCoord(l=300.0 * u.deg, b=-14.0 * u.deg, frame="galactic").icrs
+    high_b = SkyCoord(l=220.0 * u.deg, b=-40.0 * u.deg, frame="galactic").icrs
+    assert fallback_router.covers("legacy_dr10", float(low_b.ra.deg), float(low_b.dec.deg)) is False
+    assert (
+        fallback_router.covers("legacy_dr10", float(high_b.ra.deg), float(high_b.dec.deg)) is True
+    )
+
+    # Cached Legacy DR10 MOC overrides analytic fallback.
+    leg_cone = MocSurveyRouter.cone_moc(150.0, 15.0, 2.0, max_depth=8)
+    leg_path = tmp_path / LEGACY_DR10_MOC_FILENAME
+    leg_cone.save(str(leg_path), format="fits", overwrite=True)
+    assert load_legacy_dr10_moc(tmp_path) is not None
+    assert ensure_legacy_dr10_moc(tmp_path) == leg_path
+
+    router = MocSurveyRouter.with_default_surveys(moc_dir=tmp_path)
+    assert router.covers("legacy_dr10", 150.0, 15.0) is True
+    assert router.covers("legacy_dr10", float(high_b.ra.deg), float(high_b.dec.deg)) is False

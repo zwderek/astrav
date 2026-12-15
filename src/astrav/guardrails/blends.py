@@ -45,6 +45,13 @@ DEFAULT_HOTDOG_S_REF_MJY = 1.0
 DEFAULT_HOTDOG_COUNT_SLOPE = 1.5
 _HARD_WISE_CC_CODES = frozenset({"D", "P", "H", "O"})
 _WISE_UNDETECTED_QUAL = frozenset({"U", "X"})
+UNWISE_HARD_SHIFT_ARCSEC = 0.15
+UNWISE_HARD_SHIFT_SIGMA = 3.0
+UNWISE_SOFT_SHIFT_ARCSEC = 0.10
+UNWISE_SOFT_SHIFT_SIGMA = 2.0
+OPTICALLY_THICK_DISK_L_IR_THRESHOLD = 0.10
+RADIO_ON_SOURCE_RADIUS_ARCSEC = 5.0
+RADIO_OFFSET_OUTER_RADIUS_ARCSEC = 12.0
 WISE_BAND_FWHM_ARCSEC: dict[str, float] = {
     "W1": 6.1,
     "W2": 6.4,
@@ -75,8 +82,10 @@ SIMBAD_ACTIVE_OTYPES: frozenset[str] = frozenset(
         "EB*",
         "EB?",
         "EM*",
+        "EMLINE*",
         "ER*",
         "FL*",
+        "HAEBE",
         "HII",
         "LP*",
         "MIRA",
@@ -85,6 +94,8 @@ SIMBAD_ACTIVE_OTYPES: frozenset[str] = frozenset(
         "OR*",
         "PA*",
         "PN",
+        "PR*",
+        "PR?",
         "QSO",
         "RGB*",
         "ROTV*",
@@ -94,8 +105,28 @@ SIMBAD_ACTIVE_OTYPES: frozenset[str] = frozenset(
         "SY1",
         "SY2",
         "TT*",
+        "TT?",
         "WD*",
+        "Y*?",
         "Y*O",
+        "YSO",
+    }
+)
+
+SIMBAD_YSO_EMISSION_OTYPES: frozenset[str] = frozenset(
+    {
+        "AE*",
+        "EM*",
+        "EMLINE*",
+        "HAEBE",
+        "OR*",
+        "PR*",
+        "PR?",
+        "TT*",
+        "TT?",
+        "Y*?",
+        "Y*O",
+        "YSO",
     }
 )
 
@@ -174,10 +205,25 @@ class BlendInput(BaseModel):
 
     # Optional radio AGN auto-veto inputs.
     radio_peak_snr: float | None = Field(default=None, ge=0.0)
+    radio_peak_offset_arcsec: float | None = Field(default=None, ge=0.0)
+    radio_peak_snr_5arcsec: float | None = Field(default=None, ge=0.0)
     radio_snr_threshold: float = Field(default=5.0, gt=0.0)
     radio_flux_mjy: float | None = Field(default=None, ge=0.0)
     radio_flux_threshold_mjy: float = Field(default=1.0, gt=0.0)
     radio_agn_detected: bool | None = None
+
+    # Optional chromatic unWISE W1->W2 centroid-shift and mid-IR color inputs.
+    unwise_w1_offset_arcsec: float | None = Field(default=None, ge=0.0)
+    unwise_w2_offset_arcsec: float | None = Field(default=None, ge=0.0)
+    unwise_w2_minus_w1_arcsec: float | None = Field(default=None, ge=0.0)
+    unwise_w2_minus_w1_sigma: float | None = Field(default=None, ge=0.0)
+    w3_minus_w4_mag: float | None = None
+
+    # Optional X-ray and Class II YSO / optically thick disk inputs.
+    xray_detected: bool | None = None
+    xray_det_like: float | None = Field(default=None, ge=0.0)
+    xray_lum_erg_s: float | None = Field(default=None, ge=0.0)
+    excess_l_ir_over_l_star: float | None = Field(default=None, ge=0.0)
 
     # Optional calibrated hard-vs-soft veto mode inputs (default False preserves smoke_3star).
     calibrated_veto_mode: bool = Field(default=False)
@@ -209,6 +255,7 @@ class BlendInput(BaseModel):
     residual_dipole_ratio: float | None = Field(default=None, ge=0.0)
     residual_peak_amplitude: float | None = Field(default=None, ge=0.0)
     residual_peak_snr: float | None = Field(default=None, ge=0.0)
+    residual_is_bipolar_dipole: bool | None = None
     residual_dipole_pct: float | None = Field(default=None, ge=0.0, le=100.0)
     residual_dipole_control_p95: float | None = Field(default=None, gt=0.0)
     residual_dipole_g_bins: list[ResidualDipoleGBin] | None = None
@@ -307,6 +354,33 @@ def _triggers_radio_agn(inp: BlendInput) -> bool:
     )
 
 
+def _triggers_calibrated_radio_agn(inp: BlendInput) -> bool:
+    """Calibrated hard radio AGN veto restricted to on-source peaks within ``<= 5.0\"``."""
+    if inp.radio_peak_snr_5arcsec is not None:
+        return inp.radio_peak_snr_5arcsec >= inp.radio_snr_threshold
+    if inp.radio_peak_offset_arcsec is not None:
+        if inp.radio_peak_offset_arcsec > RADIO_ON_SOURCE_RADIUS_ARCSEC:
+            return False
+        if inp.radio_peak_snr is not None:
+            return inp.radio_peak_snr >= inp.radio_snr_threshold
+        if inp.radio_agn_detected is True:
+            return True
+        return inp.radio_flux_mjy is not None and inp.radio_flux_mjy >= inp.radio_flux_threshold_mjy
+    return _triggers_radio_agn(inp)
+
+
+def _triggers_calibrated_radio_offset_source(inp: BlendInput) -> bool:
+    """Return True when a ``>= 5 sigma`` radio source lies at ``5.0\" < offset <= 12.0\"``."""
+    return (
+        inp.radio_peak_offset_arcsec is not None
+        and RADIO_ON_SOURCE_RADIUS_ARCSEC
+        < inp.radio_peak_offset_arcsec
+        <= RADIO_OFFSET_OUTER_RADIUS_ARCSEC
+        and inp.radio_peak_snr is not None
+        and inp.radio_peak_snr >= inp.radio_snr_threshold
+    )
+
+
 def _triggers_calibrated_wise_artifact(inp: BlendInput) -> bool:
     """Calibrated hard WISE artifact veto: D/P/H/O on detected bands, ext>=2, gated W4 cirrus."""
     if inp.wise_artifact_detected is True:
@@ -324,8 +398,57 @@ def _triggers_calibrated_wise_artifact(inp: BlendInput) -> bool:
         inp.wise_w4_cirrus_var is not None
         and inp.wise_w4_cirrus_var >= inp.wise_cirrus_var_threshold
     ):
-        return inp.w3_excess_snr is None or inp.w3_excess_snr < 3.0
+        w4_undetected = (
+            inp.wise_ph_qual is not None
+            and len(inp.wise_ph_qual) == 4
+            and inp.wise_ph_qual[3].upper() in _WISE_UNDETECTED_QUAL
+        )
+        if not w4_undetected:
+            return inp.w3_excess_snr is None or inp.w3_excess_snr < 3.0
     return False
+
+
+def _triggers_unwise_chromatic_blend(inp: BlendInput) -> bool:
+    return (
+        inp.unwise_w2_minus_w1_arcsec is not None
+        and inp.unwise_w2_minus_w1_sigma is not None
+        and inp.unwise_w2_minus_w1_arcsec >= UNWISE_HARD_SHIFT_ARCSEC
+        and inp.unwise_w2_minus_w1_sigma >= UNWISE_HARD_SHIFT_SIGMA
+    )
+
+
+def _triggers_soft_unwise_centroid_shift(inp: BlendInput) -> bool:
+    if _triggers_unwise_chromatic_blend(inp):
+        return False
+    return (
+        inp.unwise_w2_minus_w1_arcsec is not None
+        and inp.unwise_w2_minus_w1_sigma is not None
+        and inp.unwise_w2_minus_w1_arcsec >= UNWISE_SOFT_SHIFT_ARCSEC
+        and inp.unwise_w2_minus_w1_sigma >= UNWISE_SOFT_SHIFT_SIGMA
+    )
+
+
+def _simbad_otype_tokens(simbad_otype: str | None) -> list[str]:
+    if not simbad_otype:
+        return []
+    return [
+        tok.strip().upper()
+        for part in simbad_otype.replace("|", ",").split(",")
+        for tok in part.split()
+        if tok.strip()
+    ]
+
+
+def _is_simbad_yso_emission_otype(simbad_otype: str | None) -> bool:
+    return any(tok in SIMBAD_YSO_EMISSION_OTYPES for tok in _simbad_otype_tokens(simbad_otype))
+
+
+def _triggers_class_ii_yso(inp: BlendInput) -> bool:
+    return (
+        inp.excess_l_ir_over_l_star is not None
+        and inp.excess_l_ir_over_l_star >= OPTICALLY_THICK_DISK_L_IR_THRESHOLD
+        and (inp.xray_detected is True or _is_simbad_yso_emission_otype(inp.simbad_otype))
+    )
 
 
 def _triggers_gaia_neighbor_3arcsec(inp: BlendInput) -> bool:
@@ -344,15 +467,7 @@ def _triggers_gaia_hard_binary(inp: BlendInput) -> bool:
 def _is_simbad_active_otype(inp: BlendInput) -> bool:
     if inp.simbad_active_otype is not None:
         return inp.simbad_active_otype
-    if not inp.simbad_otype:
-        return False
-    tokens = [
-        tok.strip().upper()
-        for part in inp.simbad_otype.replace("|", ",").split(",")
-        for tok in part.split()
-        if tok.strip()
-    ]
-    return any(tok in SIMBAD_ACTIVE_OTYPES for tok in tokens)
+    return any(tok in SIMBAD_ACTIVE_OTYPES for tok in _simbad_otype_tokens(inp.simbad_otype))
 
 
 def _resolve_dipole_p95_threshold(inp: BlendInput) -> float | None:
@@ -434,10 +549,14 @@ def _evaluate_calibrated_blend_prior(inp: BlendInput) -> FalsifierOutput:
         metrics["p_blend_psf"] = p_blend_psf
 
     # Hard auto-vetoes ONLY (triggered_mimic = True).
-    if _triggers_radio_agn(inp):
+    if _triggers_calibrated_radio_agn(inp):
         hard_flags.append("AUTO_MIMIC_RADIO_AGN")
     if _triggers_calibrated_wise_artifact(inp):
         hard_flags.append("AUTO_MIMIC_WISE_ARTIFACT")
+    if _triggers_unwise_chromatic_blend(inp):
+        hard_flags.append("AUTO_MIMIC_UNWISE_CHROMATIC_BLEND")
+    if _triggers_class_ii_yso(inp):
+        hard_flags.append("AUTO_MIMIC_CLASS_II_YSO")
     if _triggers_gaia_neighbor_3arcsec(inp):
         hard_flags.append("GAIA_NEIGHBOR_3ARCSEC")
     if inp.euclid_mer_neighbor_within_1p5arcsec is True:
@@ -446,6 +565,18 @@ def _evaluate_calibrated_blend_prior(inp: BlendInput) -> FalsifierOutput:
         hard_flags.append("GAIA_HARD_BINARY")
 
     # Structured soft risk scores (NEVER trigger triggered_mimic).
+    if _triggers_soft_unwise_centroid_shift(inp):
+        soft_flags.append("SOFT_UNWISE_CENTROID_SHIFT")
+    if inp.xray_detected is True:
+        soft_flags.append("SOFT_XRAY_ACTIVE_YSO")
+    if (
+        inp.excess_l_ir_over_l_star is not None
+        and inp.excess_l_ir_over_l_star >= OPTICALLY_THICK_DISK_L_IR_THRESHOLD
+    ):
+        soft_flags.append("SOFT_OPTICALLY_THICK_DISK")
+    if _triggers_calibrated_radio_offset_source(inp):
+        soft_flags.append("SOFT_RADIO_OFFSET_SOURCE")
+
     sed_excess_ok = inp.sed_excess_required is not False
     if inp.sed_mimic_binary is True and sed_excess_ok:
         soft_flags.append("SOFT_SED_MIMIC_BINARY")
@@ -465,14 +596,19 @@ def _evaluate_calibrated_blend_prior(inp: BlendInput) -> FalsifierOutput:
     dipole_score_val = (
         inp.residual_peak_snr if inp.residual_peak_snr is not None else inp.residual_peak_amplitude
     )
+    dipole_is_bipolar = inp.residual_is_bipolar_dipole is True or (
+        inp.residual_is_bipolar_dipole is None
+        and inp.residual_dipole_ratio is not None
+        and 0.3 <= inp.residual_dipole_ratio <= 3.0
+    )
     if inp.residual_dipole_pct is not None:
         metrics["residual_dipole_pct"] = float(inp.residual_dipole_pct)
-        if inp.residual_dipole_pct >= 95.0:
+        if dipole_is_bipolar and inp.residual_dipole_pct >= 95.0:
             soft_flags.append("SOFT_RESID_DIPOLE_P95")
     elif dipole_p95_thresh is not None and dipole_score_val is not None:
         metrics["residual_dipole_control_p95"] = float(dipole_p95_thresh)
         metrics["residual_dipole_p95_ratio"] = float(dipole_score_val / dipole_p95_thresh)
-        if dipole_score_val >= dipole_p95_thresh:
+        if dipole_is_bipolar and dipole_score_val >= dipole_p95_thresh:
             soft_flags.append("SOFT_RESID_DIPOLE_P95")
 
     if excess_significant and (
@@ -524,7 +660,17 @@ def _evaluate_calibrated_blend_prior(inp: BlendInput) -> FalsifierOutput:
         "gaia_neighbor_3arcsec_flux_ratio": inp.gaia_neighbor_3arcsec_flux_ratio,
         "gaia_neighbor_10arcsec_flux_ratio": inp.gaia_neighbor_10arcsec_flux_ratio,
         "radio_peak_snr": inp.radio_peak_snr,
+        "radio_peak_offset_arcsec": inp.radio_peak_offset_arcsec,
+        "radio_peak_snr_5arcsec": inp.radio_peak_snr_5arcsec,
         "radio_flux_mjy": inp.radio_flux_mjy,
+        "unwise_w1_offset_arcsec": inp.unwise_w1_offset_arcsec,
+        "unwise_w2_offset_arcsec": inp.unwise_w2_offset_arcsec,
+        "unwise_w2_minus_w1_arcsec": inp.unwise_w2_minus_w1_arcsec,
+        "unwise_w2_minus_w1_sigma": inp.unwise_w2_minus_w1_sigma,
+        "w3_minus_w4_mag": inp.w3_minus_w4_mag,
+        "xray_det_like": inp.xray_det_like,
+        "xray_lum_erg_s": inp.xray_lum_erg_s,
+        "excess_l_ir_over_l_star": inp.excess_l_ir_over_l_star,
         "sed_mimic_binary_delta_bic": inp.sed_mimic_binary_delta_bic,
         "sed_mimic_hotdog_delta_bic": inp.sed_mimic_hotdog_delta_bic,
     }
@@ -539,6 +685,8 @@ def _evaluate_calibrated_blend_prior(inp: BlendInput) -> FalsifierOutput:
         "gaia_vari_eclipsing_binary": inp.gaia_vari_eclipsing_binary,
         "varwise_is_eb": inp.varwise_is_eb,
         "euclid_mer_neighbor_within_1p5arcsec": inp.euclid_mer_neighbor_within_1p5arcsec,
+        "xray_detected": inp.xray_detected,
+        "residual_is_bipolar_dipole": inp.residual_is_bipolar_dipole,
     }
     for key, bval in bool_metrics.items():
         if bval is not None:
@@ -766,13 +914,16 @@ class HotDogBlendFalsifier:
                     if p.name not in artifacts:
                         artifacts.append(p.name)
                 if dipoles:
-                    strongest = max(dipoles, key=lambda d: d.peak_snr)
+                    bipolar_dipoles = [d for d in dipoles if d.is_bipolar_dipole]
+                    strongest = max(bipolar_dipoles or dipoles, key=lambda d: d.peak_snr)
                     if "residual_dipole_ratio" not in raw:
                         raw["residual_dipole_ratio"] = strongest.dipole_ratio
                     if "residual_peak_amplitude" not in raw:
                         raw["residual_peak_amplitude"] = strongest.peak_amplitude
                     if "residual_peak_snr" not in raw:
                         raw["residual_peak_snr"] = strongest.peak_snr
+                    if "residual_is_bipolar_dipole" not in raw:
+                        raw["residual_is_bipolar_dipole"] = strongest.is_bipolar_dipole
                 if (
                     "optical_residual_n_sources" not in raw
                     and "optical_residual_peak_snr" not in raw
